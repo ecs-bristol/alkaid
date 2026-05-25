@@ -15,7 +15,9 @@ from .cmvm_bin import (
 )
 
 
-def alir_interp_run(bin_logic: NDArray[np.int32], data: NDArray, n_threads: int = 1, dump: bool = False):
+def alir_interp_run(
+    bin_logic: NDArray[np.int32], data: NDArray, n_threads: int = 1, dump: bool = False, ignore_lookup_oob: bool = False
+):
     from .alir_bin import run_interp
 
     inp_size = int(bin_logic[2])
@@ -23,14 +25,14 @@ def alir_interp_run(bin_logic: NDArray[np.int32], data: NDArray, n_threads: int 
 
     inputs = np.ascontiguousarray(np.ravel(data), dtype=np.float64)
     bin_logic = np.ascontiguousarray(np.ravel(bin_logic), dtype=np.int32)
-    return run_interp(bin_logic, inputs, n_threads, dump=dump)
+    return run_interp(bin_logic, inputs, n_threads, dump=dump, ignore_lookup_oob=ignore_lookup_oob)
 
 
-def alir_interp_run_json_file(path: str, data: NDArray, n_threads: int = 1, dump: bool = False):
+def alir_interp_run_json_file(path: str, data: NDArray, n_threads: int = 1, dump: bool = False, ignore_lookup_oob: bool = False):
     from .alir_bin import run_interp_json_file
 
     inputs = np.ascontiguousarray(np.ravel(data), dtype=np.float64)
-    return run_interp_json_file(path, inputs, n_threads, dump=dump)
+    return run_interp_json_file(path, inputs, n_threads, dump=dump, ignore_lookup_oob=ignore_lookup_oob)
 
 
 __all__ = [
