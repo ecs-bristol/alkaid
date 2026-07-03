@@ -145,7 +145,8 @@ def _trace(inputs: Sequence[FVariable], outputs: Sequence[FVariable]):
                 data = v._data
                 assert id0 < ii, f'{id0} {ii} {v.id}'
                 assert v._table is not None, 'lookup must have a table'
-                tb_bash = v._table.spec.hash
+                _pk = getattr(v._table, 'pack_key', None)
+                tb_bash = v._table.spec.hash if _pk is None else f'{v._table.spec.hash}:{_pk}'
                 if tb_bash in table_id_map:
                     data = table_id_map[tb_bash]
                 else:

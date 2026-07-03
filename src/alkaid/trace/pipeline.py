@@ -6,6 +6,33 @@ from alkaid.types import CombLogic, Op, Pipeline
 
 from .passes import canonical_sort, dead_code_elimin
 
+BRAM_LOOKUP_THRESHOLD = 7
+BRAM_STAGE_DELAY = 1
+
+
+def _is_bram_lookup(op: Op, ops) -> bool:
+    return op.opcode == 8 and op.id0 >= 0 and sum(ops[op.id0].qint.kif) >= BRAM_LOOKUP_THRESHOLD
+
+
+def _bram_aware_split_idxs(comb: CombLogic, natural_stage: np.ndarray) -> list[int]:
+    ops = comb.ops
+    stage = np.zeros(len(ops), dtype=np.int64)
+    avail = np.zeros(len(ops), dtype=np.int64)  # stage at which each op's result is usable
+    running = 0
+    for i, op in enumerate(ops):
+        s = int(natural_stage[i])
+        for p in op.input_ids:
+            if p >= 0:
+                s = max(s, int(avail[p]))
+        s = max(s, running)  # keep stages non-decreasing so ranges stay contiguous
+        running = s
+        stage[i] = s
+        avail[i] = s + BRAM_STAGE_DELAY if _is_bram_lookup(op, ops) else s
+    n_stages = int(stage[-1]) + 1 if len(stage) else 1
+    split_idxs = np.searchsorted(stage, np.arange(n_stages + 1), side='left').tolist()
+    split_idxs[-1] = len(ops)
+    return split_idxs
+
 
 def _index_remap(op: Op, idx_map: dict[int, int]) -> Op:
     if op.opcode == -1:
@@ -58,7 +85,12 @@ def to_pipeline(comb: CombLogic, n_stages: int | None = None, latency_cutoff: fl
     n_stages = n_stages if n_stages is not None else max(ceil(_latency / latency_cutoff), 1)  # type: ignore
     assert n_stages > 0, 'Number of stages must be greater than 0.'
     lat_cutoffs = np.linspace(0, _latency, n_stages + 1)[1:]
-    split_idxs = [0] + np.searchsorted(latencies, lat_cutoffs, side='right').tolist()
+    if any(_is_bram_lookup(op, comb.ops) for op in comb.ops):
+        natural_stage = np.searchsorted(lat_cutoffs, latencies, side='left')
+        split_idxs = _bram_aware_split_idxs(comb, natural_stage)
+        n_stages = len(split_idxs) - 1
+    else:
+        split_idxs = [0] + np.searchsorted(latencies, lat_cutoffs, side='right').tolist()
     if verbose:
         print(f'Latency cutoffs for splitting: {lat_cutoffs.tolist()}')
 

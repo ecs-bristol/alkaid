@@ -177,7 +177,8 @@ def output_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]]):
     return signals, assigns
 
 
-def comb_logic_gen(sol: CombLogic, fn_name: str, print_latency: bool = False, timescale: str | None = None):
+def comb_logic_gen(sol: CombLogic, fn_name: str, print_latency: bool = False, timescale: str | None = None, bram: bool = True):
+    del bram # Only used for rtl/verilog comb_logic_gen
     inp_bits = sol.inp_kifs.sum()
     out_bits = sol.out_kifs.sum()
 

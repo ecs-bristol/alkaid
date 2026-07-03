@@ -85,8 +85,15 @@ def interpret_as(
 
 
 class LookupTable:
-    def __init__(self, values: NDArray, spec: TableSpec | None = None, mask: NDArray[np.bool_] | None = None):
+    def __init__(
+        self,
+        values: NDArray,
+        spec: TableSpec | None = None,
+        mask: NDArray[np.bool_] | None = None,
+        pack_key: str | None = None,
+    ):
         assert values.ndim == 1, 'Lookup table values must be 1-dimensional'
+        self.pack_key = pack_key
         if spec is not None:
             assert values.dtype == np.int32, f'{values.dtype}'
             self.spec = spec
@@ -117,7 +124,7 @@ class LookupTable:
         return interpret_as(self.table, k, i, f)  # type: ignore
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             'spec': {
                 'hash': self.spec.hash,
                 'out_qint': {
@@ -129,6 +136,9 @@ class LookupTable:
             },
             'table': self.table.tolist(),
         }
+        if self.pack_key is not None:
+            data['pack_key'] = self.pack_key
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> 'LookupTable':
@@ -140,7 +150,7 @@ class LookupTable:
             inp_width=spec_data['inp_width'],
         )
         table = np.array(data['table'], dtype=np.int32)
-        return cls(table, spec=spec)
+        return cls(table, spec=spec, pack_key=data.get('pack_key'))
 
     def _get_pads(self, qint: QInterval) -> tuple[int, int]:
         k, i, f = qint.kif
@@ -175,7 +185,7 @@ class LookupTable:
         table = self.float_table[item]
         _mask = self.mask[item] if self.mask is not None else None
         _table, _spec, _ = to_spec(table)
-        return LookupTable(_spec, _table, _mask)
+        return LookupTable(_spec, _table, _mask, pack_key=self.pack_key)
 
     def __hash__(self) -> int:
         return hash(self.spec.hash)

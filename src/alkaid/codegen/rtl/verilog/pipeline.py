@@ -1,5 +1,5 @@
 from ....types import Pipeline
-from .comb import comb_logic_gen
+from .comb import _has_bram_lookup, comb_logic_gen
 
 
 def pipeline_logic_gen(
@@ -19,7 +19,10 @@ def pipeline_logic_gen(
     registers = [f'{reg_attr}reg [{width - 1}:0] stage{i}_inp;' for i, width in enumerate(inp_bits)]
     wires = [f'wire [{width - 1}:0] stage{i}_out;' for i, width in enumerate(out_bits)]
 
-    comb_logic = [f'{name}_stage{i} stage{i} (.model_inp(stage{i}_inp), .model_out(stage{i}_out));' for i in range(N)]
+    comb_logic = []
+    for i, s in enumerate(csol.solutions):
+        clk_bind = '.clk(clk), ' if _has_bram_lookup(s) else ''
+        comb_logic.append(f'{name}_stage{i} stage{i} ({clk_bind}.model_inp(stage{i}_inp), .model_out(stage{i}_out));')
 
     serial_logic = ['stage0_inp <= model_inp;']
     serial_logic += [f'stage{i}_inp <= stage{i - 1}_out;' for i in range(1, N)]

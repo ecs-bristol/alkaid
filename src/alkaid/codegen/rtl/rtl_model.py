@@ -18,13 +18,13 @@ from ...types import CombLogic, Pipeline
 from .. import rtl
 
 
-def binder_gen(csol: Pipeline | CombLogic, module_name: str, II: int = 1):
+def binder_gen(csol: Pipeline | CombLogic, module_name: str, II: int = 1, latency_extra: int = 0):
     k_in_max, i_in_max, f_in_max = csol.inp_kifs.max(axis=1)
     k_out_max, i_out_max, f_out_max = csol.out_kifs.max(axis=1)
     if isinstance(csol, CombLogic):
         II = latency = 0
     else:
-        latency = len(csol.solutions)
+        latency = len(csol.solutions) + latency_extra.  # Bram scheduling
 
     n_in, n_out = csol.shape
     return f"""#include <cstddef>
@@ -78,7 +78,8 @@ def canon_name(name: str) -> str:
     return re.sub(r'\W|^(?=\d)', '_', name)
 
 
-def verilog_comb_logic_gen_xls(sol: CombLogic, fn_name: str, print_latency: bool = False, timescale: str | None = None):
+def verilog_comb_logic_gen_xls(sol: CombLogic, fn_name: str, print_latency: bool = False, timescale: str | None = None, bram: bool = True):
+    del bram  # Only used for rtl/verilog comb_logic_gen
     from ..xls.xls_codegen import build_xls_function
 
     pkg, fn = build_xls_function(sol, fn_name)
@@ -192,7 +193,7 @@ class RTLModel:
             else:
                 from .verilog import comb_logic_gen
 
-        from .verilog.comb import table_mem_gen
+        from .verilog.comb import _has_bram_lookup, table_mem_gen
 
         (self._path / 'src/static').mkdir(parents=True, exist_ok=True)
         (self._path / 'sim').mkdir(exist_ok=True)
@@ -245,8 +246,9 @@ class RTLModel:
                 with open(self._path / f'src/{self._prj_name}.{fmt}', 'w') as f:
                     f.write(constraint)
 
-            # C++ binder w/ HDL wrapper for uniform bw
-            binder = binder_gen(self._pipe, f'{self._prj_name}_wrapper', 1)
+            # C++ binder w/ HDL wrapper for uniform bw.
+            bram_latency_extra = sum(1 for sol in self._pipe.solutions if _has_bram_lookup(sol))
+            binder = binder_gen(self._pipe, f'{self._prj_name}_wrapper', 1, bram_latency_extra)
 
             # Verilog IO wrapper (non-uniform bw to uniform one, clk passthrough)
             io_wrapper = generate_io_wrapper(self._pipe, self._prj_name, True)
@@ -255,10 +257,10 @@ class RTLModel:
 
             if not self._place_holder:
                 # Table memory files
-                memfiles = table_mem_gen(self._comb)
+                memfiles = table_mem_gen(self._comb, bram=False)
 
                 # Main logic
-                code = comb_logic_gen(self._comb, self._prj_name, self._print_latency, '`timescale 1ns/1ps')
+                code = comb_logic_gen(self._comb, self._prj_name, self._print_latency, '`timescale 1ns/1ps', bram=False)
                 with open(self._path / f'src/{self._prj_name}.{suffix}', 'w') as f:
                     f.write(code)
             else:
