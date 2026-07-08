@@ -49,7 +49,7 @@ def parse_utilization_vivado(utilization: str):
     matchers = []
     for name in track:
         m = re.compile(
-            rf'\|\s*{name}\s*\|\s*(?P<Used>\d+)\s*\|\s*(?P<Fixed>\d+)\s*\|\s*(?P<Prohibited>\d+)\s*\|\s*(?P<Available>\d+)\s*\|\s*[<\d\.]+\s*\|\s*\n'
+            rf'\|\s*{name}\s*\|\s*(?P<Used>[\d.]+)\s*\|\s*(?P<Fixed>\d+)\s*\|\s*(?P<Prohibited>\d+)\s*\|\s*(?P<Available>\d+)\s*\|\s*[<\d\.]+\s*\|\s*\n'
         )
         matchers.append(m)
 
@@ -60,7 +60,7 @@ def parse_utilization_vivado(utilization: str):
             print('Warning: regexp matching failed:')
             print(m.pattern)
             continue
-        used, fixed, prohibited, available = map(int, found[0])
+        used, fixed, prohibited, available = (float(x) if '.' in x else int(x) for x in found[0])
         dd[name] = used
         dd[f'{name}_fixed'] = fixed
         dd[f'{name}_prohibited'] = prohibited
@@ -375,6 +375,7 @@ def report_main(args):
         d = extra_info_from_fname(Path(path).name)
         for k, v in d.items():
             val.setdefault(k, v)
+        val.setdefault('name', Path(path).name)
 
     _key = [x.get(args.sort_by, float('inf')) for x in vals]
     _order = sorted(range(len(vals)), key=lambda i: -_key[i])
