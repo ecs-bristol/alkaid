@@ -24,7 +24,12 @@ def _is_bram_lookup_op(ops: list[Op], widths: list[int], idx: int) -> bool:
 def _has_bram_lookup(sol: CombLogic) -> bool:
     widths = [sum(op.qint.kif) for op in sol.ops]
     ref_count = sol.ref_count
-    return any(_is_bram_lookup_op(sol.ops, widths, i) for i in range(len(sol.ops)) if ref_count[i] > 0)
+    if not any(_is_bram_lookup_op(sol.ops, widths, i) for i in range(len(sol.ops)) if ref_count[i] > 0):
+        return False
+    _, _, tdp_owner, _, fabric = _bram_emit_maps(sol, widths, ref_count, True)
+    return bool(tdp_owner) or any(
+        _is_bram_lookup_op(sol.ops, widths, i) and i not in fabric
+        for i in range(len(sol.ops)) if ref_count[i] > 0)
 
 
 def gen_memfile(sol: CombLogic, op: Op) -> str:
@@ -92,6 +97,97 @@ def _bram_pack_groups(sol: CombLogic, widths: list[int], ref_count) -> list[list
             packed_groups.append(chunk)
     return packed_groups
 
+# RAMB18: 1024x18
+BRAM_TDP_PORT_WIDTH = 18      # base mode: bits per TDP port on a RAMB18 (1024x18)
+BRAM_TDP_DEPTH = 1024
+BRAM_ENABLE_TDP = True
+
+BRAM_TDP_CONFIGS = (
+    (1024, 18, 0.5), (2048, 9, 0.5),                    # RAMB18
+    (1024, 36, 1.0), (2048, 18, 1.0), (4096, 9, 1.0),   # RAMB36
+)
+
+BRAM_SDP_CONFIGS = (
+    (512, 36, 0.5), (1024, 18, 0.5), (2048, 9, 0.5), (4096, 4, 0.5),    # RAMB18
+    (512, 72, 1.0), (1024, 36, 1.0), (2048, 18, 1.0), (4096, 9, 1.0),   # RAMB36
+)
+# Eligibility: word is mapped to BRAM only if 2**(m-6) * W >= BRAM_MIN_LUT_SAVING
+# 0 admits every m>=BRAM_MIN_ADDRESS_BITS word
+BRAM_MIN_LUT_SAVING = 16
+
+
+def _bram_units(sol: CombLogic, widths: list[int], ref_count) -> list[dict]:
+    packed = _bram_pack_groups(sol, widths, ref_count)
+    in_group = {i for g in packed for i in g}
+    units: list[dict] = []
+    for g in packed:
+        units.append({'members': g, 'm': widths[sol.ops[g[0]].id0],
+                      'W': sum(widths[i] for i in g)})
+    for i, op in enumerate(sol.ops):
+        if (op.opcode == 8 and op.id0 >= 0 and ref_count[i] > 0
+                and _uses_bram(widths[op.id0]) and i not in in_group):
+            units.append({'members': [i], 'm': widths[op.id0], 'W': widths[i]})
+    return units
+
+
+def _tiles_single(m: int, W: int) -> float:
+    """Estimated Block-RAM tiles a lone (SDP) unit costs, best shape from the
+    SDP menu, cascading in depth and width when the unit exceeds one primitive."""
+    rows = 1 << m
+    return min(ceil(rows / d) * ceil(W / w) * t for d, w, t in BRAM_SDP_CONFIGS)
+
+
+def _pair_config(ua: dict, ub: dict) -> dict | None:
+    """Cheapest TDP configuration that fits units a and b in one primitive.
+    """
+    shared_ok = (ua['sig'] == ub['sig'] and ua['m'] == ub['m'] and ua['W'] == ub['W'])
+    best = None
+    for rows, wp, tiles in BRAM_TDP_CONFIGS:
+        if shared_ok and ua['W'] <= wp and (1 << ua['m']) <= rows:
+            meta = {'kind': 'shared', 'depth': 1 << ua['m'], 'offset_b': 0,
+                    'w_out': ua['W'], 'tiles': tiles}
+        elif ua['W'] <= wp and ub['W'] <= wp and (1 << ua['m']) + (1 << ub['m']) <= rows:
+            meta = {'kind': 'stack', 'depth': (1 << ua['m']) + (1 << ub['m']),
+                    'offset_b': 1 << ua['m'], 'w_out': max(ua['W'], ub['W']), 'tiles': tiles}
+        else:
+            continue
+        if best is None or meta['tiles'] < best['tiles']:
+            best = meta
+    return best
+
+
+def plan_bram_configs(sol: CombLogic, units: list[dict], widths: list[int]) -> tuple[list[dict], list[dict]]:
+    """Assign BRAM units to SDP, or pair two into one TDP primitive.
+
+    Every candidate pair is scored over the TDP config menu (RAMB18/RAMB36 x
+    depth/width modes, content-shared or stacked) by the tiles it SAVES vs
+    both units going single.
+    Greedy matching takes the highest-value pairs first and never pairs at zero
+    or negative value. Unpaired units fall back to SDP.
+    """
+    for u in units:
+        u['sig'] = sha256(_unit_memfile(sol, u, widths).encode('utf-8')).hexdigest()
+        u['tiles1'] = _tiles_single(u['m'], u['W'])
+    cands = []
+    for a in range(len(units)):
+        for b in range(a + 1, len(units)):
+            meta = _pair_config(units[a], units[b])
+            if meta is None:
+                continue
+            value = units[a]['tiles1'] + units[b]['tiles1'] - meta['tiles']
+            if value > 1e-9:
+                cands.append((value, a, b, meta))
+    cands.sort(key=lambda c: (-c[0], c[1], c[2]))
+    used = [False] * len(units)
+    pairs: list[dict] = []
+    for value, a, b, meta in cands:
+        if used[a] or used[b]:
+            continue
+        used[a] = used[b] = True
+        pairs.append({'a': units[a], 'b': units[b], **meta})
+    sdp = [u for i, u in enumerate(units) if not used[i]]
+    return sdp, pairs
+
 
 def gen_packed_memfile(sol: CombLogic, group: list[int], widths: list[int]) -> str:
     assert sol.lookup_tables is not None
@@ -130,6 +226,61 @@ def get_packed_table_name_memfile(sol: CombLogic, group: list[int], widths: list
     return f'packed_table_{str(uuid)}.mem', memfile
 
 
+def _unit_memfile(sol: CombLogic, unit: dict, widths: list[int]) -> str:
+    """The .mem contents of one BRAM unit (single table or packed group)."""
+    members = unit['members']
+    if len(members) == 1:
+        return gen_memfile(sol, sol.ops[members[0]])
+    return gen_packed_memfile(sol, members, widths)
+
+
+def gen_tdp_memfile(sol: CombLogic, pair: dict, widths: list[int]) -> str:
+    ndigits = ceil(pair['w_out'] / 4)
+
+    def rows(unit: dict) -> list[str]:
+        out = []
+        for line in _unit_memfile(sol, unit, widths).split('\n'):
+            out.append('X' * ndigits if set(line) == {'X'} else line.zfill(ndigits))
+        return out
+
+    if pair['kind'] == 'shared':
+        return '\n'.join(rows(pair['a']))
+    return '\n'.join(rows(pair['a']) + rows(pair['b']))
+
+
+def get_tdp_table_name_memfile(sol: CombLogic, pair: dict, widths: list[int]) -> tuple[str, str]:
+    memfile = gen_tdp_memfile(sol, pair, widths)
+    hash_obj = sha256(memfile.encode('utf-8'))
+    uuid = UUID(int=int(hash_obj.hexdigest()[:32], 16), version=4)
+    return f'tdp_table_{str(uuid)}.mem', memfile
+
+
+def _bram_emit_maps(sol: CombLogic, widths: list[int], ref_count, bram: bool):
+    if not bram:
+        return {}, {}, {}, set(), set()
+    units = _bram_units(sol, widths, ref_count)
+    fabric: set[int] = set()
+    if BRAM_MIN_LUT_SAVING > 0:
+        kept = []
+        for u in units:
+            saving = (1 << max(u['m'] - 6, 0)) * u['W']
+            if saving < BRAM_MIN_LUT_SAVING:
+                fabric.update(u['members'])
+            else:
+                kept.append(u)
+        units = kept
+    if BRAM_ENABLE_TDP:
+        sdp, pairs = plan_bram_configs(sol, units, widths)
+    else:
+        sdp, pairs = units, []
+    packed_owner = {u['members'][0]: u['members'] for u in sdp if len(u['members']) > 1}
+    packed_members = {m: u['members'][0] for u in sdp if len(u['members']) > 1 for m in u['members']}
+    tdp_owner = {p['a']['members'][0]: p for p in pairs}
+    tdp_skip = {m for p in pairs for m in (p['a']['members'] + p['b']['members'])
+                if m != p['a']['members'][0]}
+    return packed_owner, packed_members, tdp_owner, tdp_skip, fabric
+
+
 def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency: bool = False, bram: bool = True) -> list[str]:
     ops = sol.ops
     kifs = [op.qint.kif for op in ops]
@@ -141,10 +292,8 @@ def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency:
     lines: list[str] = []
     ref_count = sol.ref_count
 
-    # Pack address-sharing tables into one BRAM: owner=group[0] emits it, members are skipped.
-    packed_groups = _bram_pack_groups(sol, widths, ref_count) if bram else []
-    packed_owner = {group[0]: group for group in packed_groups}                   # owner -> group
-    packed_members = {idx: group[0] for group in packed_groups for idx in group}  # member -> owner
+    # BRAM emission plan: SDP packed groups and TDP pairs
+    packed_owner, packed_members, tdp_owner, tdp_skip, fabric = _bram_emit_maps(sol, widths, ref_count, bram)
 
     for i, op in enumerate(ops):
         if ref_count[i] == 0:
@@ -254,10 +403,34 @@ def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency:
                 line = f'{_def} multiplier #({bw0},{bw1},{s0},{s1},{bw}) op_{i} ({v0},{v1},{v});'
 
             case 8:  # Lookup Table
-                if i in packed_members and packed_members[i] != i:
+                if (i in packed_members and packed_members[i] != i) or i in tdp_skip:
                     continue
 
                 bw0_actual = widths[op.id0]
+
+                if i in tdp_owner:
+                    pair = tdp_owner[i]
+                    ua, ub = pair['a'], pair['b']
+                    ga, gb = ua['members'], ub['members']
+                    bw_a = widths[sol.ops[ga[0]].id0]
+                    bw_b = widths[sol.ops[gb[0]].id0]
+                    w_out = pair['w_out']
+                    name = get_tdp_table_name_memfile(sol, pair, widths)[0]
+                    out_a, out_b = f'tdp_a_{i}', f'tdp_b_{i}'
+                    for idx in ga + gb:
+                        lines.append(f'wire [{widths[idx] - 1}:0] v{idx};')
+                    lines.append(f'wire [{w_out - 1}:0] {out_a};')
+                    lines.append(f'wire [{w_out - 1}:0] {out_b};')
+                    lines.append(
+                        f'lookup_table_bram_tdp #({bw_a},{bw_b},{w_out},{pair["depth"]},{pair["offset_b"]},"{name}") '
+                        f'op_tdp_{i} (clk, v{sol.ops[ga[0]].id0}, v{sol.ops[gb[0]].id0}, {out_a}, {out_b});')
+                    for grp, src in ((ga, out_a), (gb, out_b)):
+                        offset = 0
+                        for idx in grp:
+                            bw_idx = widths[idx]
+                            lines.append(f'assign v{idx}[{bw_idx - 1}:0] = {src}[{offset + bw_idx - 1}:{offset}];')
+                            offset += bw_idx
+                    continue
 
                 if i in packed_owner:
                     group = packed_owner[i]
@@ -279,7 +452,7 @@ def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency:
                         offset += bw_idx
                     continue
 
-                if bram and _uses_bram(bw0_actual):
+                if bram and _uses_bram(bw0_actual) and i not in fabric:
                     name = get_table_name_memfile(sol, op)[0]
                     line = f'{_def} lookup_table_bram #({bw0_actual},{bw},"{name}") op_{i} (clk, v{op.id0}, {v});'
                 else:
@@ -323,7 +496,9 @@ def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency:
     return lines
 
 
-def output_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], register_non_bram_outputs: bool = False) -> list[str]:
+def output_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], register_non_bram_outputs: bool = False,
+               fabric: set[int] | None = None) -> list[str]:
+    fabric = fabric or set()
     lines = []
     op_widths = [sum(op.qint.kif) for op in sol.ops]
     widths = sol.out_kifs.sum(axis=0).tolist()
@@ -339,7 +514,7 @@ def output_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], register_no
         bw = widths[i]
         assert not sol.out_negs[i]
         source = f'v{idx}[{bw - 1}:0]'
-        if register_non_bram_outputs and not _is_bram_lookup_op(sol.ops, op_widths, idx):
+        if register_non_bram_outputs and (idx in fabric or not _is_bram_lookup_op(sol.ops, op_widths, idx)):
             reg_name = f'model_out_delay_{i}'
             lines.append(f'reg [{bw - 1}:0] {reg_name};')
             lines.append(f'assign model_out[{i0}:{i1}] = {reg_name};')
@@ -368,7 +543,9 @@ def comb_logic_gen(sol: CombLogic, fn_name: str, print_latency: bool = False, ti
 
     neg_repo: dict[int, tuple[int, str]] = {}
     ssa_lines = ssa_gen(sol, neg_repo=neg_repo, print_latency=print_latency, bram=bram)
-    output_lines = output_gen(sol, neg_repo, register_non_bram_outputs=has_bram)
+    _op_widths = [sum(op.qint.kif) for op in sol.ops]
+    *_, _fabric = _bram_emit_maps(sol, _op_widths, sol.ref_count, bram)
+    output_lines = output_gen(sol, neg_repo, register_non_bram_outputs=has_bram, fabric=_fabric)
 
     indent = '    '
     base_indent = '\n'
@@ -395,19 +572,22 @@ def table_mem_gen(sol: CombLogic, bram: bool = True) -> dict[str, str]:
     if not sol.lookup_tables:
         return {}
     widths = [sum(op.qint.kif) for op in sol.ops]
-    packed_groups = _bram_pack_groups(sol, widths, sol.ref_count) if bram else []
-    packed_owner = {group[0]: group for group in packed_groups}
-    packed_members = {idx: group[0] for group in packed_groups for idx in group}
+    packed_owner, packed_members, tdp_owner, tdp_skip, _fabric = _bram_emit_maps(sol, widths, sol.ref_count, bram)
 
     mem_files = {}
     for i, op in enumerate(sol.ops):
         if not op.opcode == 8:
             continue
+        if i in tdp_owner:
+            name, memfile = get_tdp_table_name_memfile(sol, tdp_owner[i], widths)
+            mem_files[name] = memfile
+            continue
+        if i in tdp_skip:
+            continue  # emitted with the TDP owner's combined memfile
         if i in packed_members and packed_members[i] != i:
             continue  # emitted with the owner's packed memfile
         if i in packed_owner:
-            group = packed_owner[i]
-            name, memfile = get_packed_table_name_memfile(sol, group, widths)
+            name, memfile = get_packed_table_name_memfile(sol, packed_owner[i], widths)
             mem_files[name] = memfile
             continue
         name, memfile = get_table_name_memfile(sol, op)

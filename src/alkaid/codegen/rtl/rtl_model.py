@@ -24,7 +24,7 @@ def binder_gen(csol: Pipeline | CombLogic, module_name: str, II: int = 1, latenc
     if isinstance(csol, CombLogic):
         II = latency = 0
     else:
-        latency = len(csol.solutions) + latency_extra.  # Bram scheduling
+        latency = len(csol.solutions) + latency_extra  # Bram scheduling
 
     n_in, n_out = csol.shape
     return f"""#include <cstddef>
