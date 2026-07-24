@@ -26,8 +26,8 @@ def _has_bram_lookup(sol: CombLogic) -> bool:
     ref_count = sol.ref_count
     if not any(_is_bram_lookup_op(sol.ops, widths, i) for i in range(len(sol.ops)) if ref_count[i] > 0):
         return False
-    _, _, tdp_owner, _, fabric = _bram_emit_maps(sol, widths, ref_count, True)
-    return bool(tdp_owner) or any(
+    _, _, tdp_owner, _, pump_owner, _, fabric = _bram_emit_maps(sol, widths, ref_count, True)
+    return bool(tdp_owner) or bool(pump_owner) or any(
         _is_bram_lookup_op(sol.ops, widths, i) and i not in fabric
         for i in range(len(sol.ops)) if ref_count[i] > 0)
 
@@ -189,6 +189,106 @@ def plan_bram_configs(sol: CombLogic, units: list[dict], widths: list[int]) -> t
     return sdp, pairs
 
 
+_BRAM_PUMP_READS = 4
+BRAM_PUMP_MODE = False
+_BRAM_PUMP_STAGE_DELAY = 4
+
+
+def _fits_one_sdp(u: dict) -> bool:
+    return any((1 << u['m']) <= d and u['W'] <= w for d, w, _ in BRAM_SDP_CONFIGS)
+
+
+def _pump_cfg_tiles(depth: int, wmax: int) -> float | None:
+    best = None
+    for rows, wp, t in BRAM_TDP_CONFIGS:
+        if depth <= rows and wmax <= wp and (best is None or t < best):
+            best = t
+    return best
+
+
+def plan_pumped_quads(sdp: list[dict], pairs: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Merge compatible BRAM items into pumped primitives."""
+    items: list[dict] = []
+    passthrough: list[dict] = []
+    for p in pairs:
+        items.append({'members': [('pair', p)], 'reads': 2, 'depth': p['depth'],
+                      'wmax': p['w_out'], 'tiles': p['tiles']})
+    for u in sdp:
+        if _fits_one_sdp(u):
+            items.append({'members': [('single', u)], 'reads': 1, 'depth': 1 << u['m'],
+                          'wmax': u['W'], 'tiles': u['tiles1']})
+        else:
+            passthrough.append(u)
+    merged = True
+    while merged:
+        merged = False
+        best = None
+        for i in range(len(items)):
+            for j in range(i + 1, len(items)):
+                a, b = items[i], items[j]
+                if a['reads'] + b['reads'] > _BRAM_PUMP_READS:
+                    continue
+                t = _pump_cfg_tiles(a['depth'] + b['depth'], max(a['wmax'], b['wmax']))
+                if t is None:
+                    continue
+                value = a['tiles'] + b['tiles'] - t
+                if value > 1e-9 and (best is None or value > best[0]):
+                    best = (value, i, j, t)
+        if best is not None:
+            _, i, j, t = best
+            a, b = items[i], items[j]
+            items = [it for k, it in enumerate(items) if k not in (i, j)]
+            items.append({'members': a['members'] + b['members'],
+                          'reads': a['reads'] + b['reads'],
+                          'depth': a['depth'] + b['depth'],
+                          'wmax': max(a['wmax'], b['wmax']), 'tiles': t})
+            merged = True
+    return items, passthrough
+
+
+def _pump_slots(item: dict) -> tuple[list[tuple[dict, int]], list[tuple[dict, int]], int]:
+    """Return the read slots, stored images, and depth for a pumped item."""
+    slots: list[tuple[dict, int]] = []
+    images: list[tuple[dict, int]] = []
+    off = 0
+    for mk, obj in item['members']:
+        if mk == 'pair' and obj['kind'] == 'shared':
+            slots.append((obj['a'], off))
+            slots.append((obj['b'], off))
+            images.append((obj['a'], off))
+            off += obj['depth']
+        elif mk == 'pair':
+            a, b = obj['a'], obj['b']
+            slots.append((a, off))
+            slots.append((b, off + (1 << a['m'])))
+            images.append((a, off))
+            images.append((b, off + (1 << a['m'])))
+            off += obj['depth']
+        else:
+            slots.append((obj, off))
+            images.append((obj, off))
+            off += 1 << obj['m']
+    return slots, images, off
+
+
+def gen_pump_memfile(sol: CombLogic, item: dict, widths: list[int]) -> str:
+    """Build the memory image for a pumped primitive."""
+    _, images, _ = _pump_slots(item)
+    ndigits = ceil(item['wmax'] / 4)
+    lines: list[str] = []
+    for unit, _off in images:
+        for line in _unit_memfile(sol, unit, widths).split('\n'):
+            lines.append('X' * ndigits if set(line) == {'X'} else line.zfill(ndigits))
+    return '\n'.join(lines)
+
+
+def get_pump_table_name_memfile(sol: CombLogic, item: dict, widths: list[int]) -> tuple[str, str]:
+    memfile = gen_pump_memfile(sol, item, widths)
+    hash_obj = sha256(memfile.encode('utf-8'))
+    uuid = UUID(int=int(hash_obj.hexdigest()[:32], 16), version=4)
+    return f'pump_table_{str(uuid)}.mem', memfile
+
+
 def gen_packed_memfile(sol: CombLogic, group: list[int], widths: list[int]) -> str:
     assert sol.lookup_tables is not None
     total_width = sum(widths[idx] for idx in group)
@@ -257,7 +357,7 @@ def get_tdp_table_name_memfile(sol: CombLogic, pair: dict, widths: list[int]) ->
 
 def _bram_emit_maps(sol: CombLogic, widths: list[int], ref_count, bram: bool):
     if not bram:
-        return {}, {}, {}, set(), set()
+        return {}, {}, {}, set(), {}, set(), set()
     units = _bram_units(sol, widths, ref_count)
     fabric: set[int] = set()
     if BRAM_MIN_LUT_SAVING > 0:
@@ -273,12 +373,39 @@ def _bram_emit_maps(sol: CombLogic, widths: list[int], ref_count, bram: bool):
         sdp, pairs = plan_bram_configs(sol, units, widths)
     else:
         sdp, pairs = units, []
+    pump_owner: dict[int, dict] = {}
+    pump_skip: set[int] = set()
+    if BRAM_PUMP_MODE and BRAM_ENABLE_TDP:
+        items, passthrough = plan_pumped_quads(sdp, pairs)
+        sdp, pairs = list(passthrough), []
+        for it in items:
+            members = it['members']
+            if len(members) == 1:
+                mk, obj = members[0]
+                (pairs if mk == 'pair' else sdp).append(obj)
+                continue
+            if it['reads'] <= 2:
+                # Two singles fit a standard TDP primitive.
+                assert all(mk == 'single' for mk, _ in members), members
+                a, b = members[0][1], members[1][1]
+                pairs.append({'a': a, 'b': b, 'kind': 'stack',
+                              'depth': (1 << a['m']) + (1 << b['m']),
+                              'offset_b': 1 << a['m'],
+                              'w_out': max(a['W'], b['W']), 'tiles': it['tiles']})
+                continue
+            slots, _images, _depth = _pump_slots(it)
+            owner = slots[0][0]['members'][0]
+            pump_owner[owner] = it
+            for unit, _off in slots:
+                for mm in unit['members']:
+                    if mm != owner:
+                        pump_skip.add(mm)
     packed_owner = {u['members'][0]: u['members'] for u in sdp if len(u['members']) > 1}
     packed_members = {m: u['members'][0] for u in sdp if len(u['members']) > 1 for m in u['members']}
     tdp_owner = {p['a']['members'][0]: p for p in pairs}
     tdp_skip = {m for p in pairs for m in (p['a']['members'] + p['b']['members'])
                 if m != p['a']['members'][0]}
-    return packed_owner, packed_members, tdp_owner, tdp_skip, fabric
+    return packed_owner, packed_members, tdp_owner, tdp_skip, pump_owner, pump_skip, fabric
 
 
 def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency: bool = False, bram: bool = True) -> list[str]:
@@ -293,7 +420,8 @@ def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency:
     ref_count = sol.ref_count
 
     # BRAM emission plan: SDP packed groups and TDP pairs
-    packed_owner, packed_members, tdp_owner, tdp_skip, fabric = _bram_emit_maps(sol, widths, ref_count, bram)
+    packed_owner, packed_members, tdp_owner, tdp_skip, pump_owner, pump_skip, fabric = \
+        _bram_emit_maps(sol, widths, ref_count, bram)
 
     for i, op in enumerate(ops):
         if ref_count[i] == 0:
@@ -572,7 +700,8 @@ def table_mem_gen(sol: CombLogic, bram: bool = True) -> dict[str, str]:
     if not sol.lookup_tables:
         return {}
     widths = [sum(op.qint.kif) for op in sol.ops]
-    packed_owner, packed_members, tdp_owner, tdp_skip, _fabric = _bram_emit_maps(sol, widths, sol.ref_count, bram)
+    packed_owner, packed_members, tdp_owner, tdp_skip, pump_owner, pump_skip, _fabric = \
+        _bram_emit_maps(sol, widths, sol.ref_count, bram)
 
     mem_files = {}
     for i, op in enumerate(sol.ops):
