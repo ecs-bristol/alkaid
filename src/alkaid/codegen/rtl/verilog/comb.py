@@ -531,10 +531,48 @@ def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency:
                 line = f'{_def} multiplier #({bw0},{bw1},{s0},{s1},{bw}) op_{i} ({v0},{v1},{v});'
 
             case 8:  # Lookup Table
-                if (i in packed_members and packed_members[i] != i) or i in tdp_skip:
+                if (i in packed_members and packed_members[i] != i) or i in tdp_skip or i in pump_skip:
                     continue
 
                 bw0_actual = widths[op.id0]
+
+                if i in pump_owner:
+                    item = pump_owner[i]
+                    slots, _images, depth = _pump_slots(item)
+                    w_out = item['wmax']
+                    name = get_pump_table_name_memfile(sol, item, widths)[0]
+                    declared: set[int] = set()
+                    for unit, _off in slots:
+                        for idx in unit['members']:
+                            if idx not in declared:
+                                declared.add(idx)
+                                lines.append(f'wire [{widths[idx] - 1}:0] v{idx};')
+                    if not 0 < len(slots) <= _BRAM_PUMP_READS:
+                        raise ValueError(f'invalid pumped BRAM slot count: {len(slots)}')
+                    # Mirror slot 0 when not all read ports are used.
+                    full = list(slots) + [slots[0]] * (_BRAM_PUMP_READS - len(slots))
+                    outs = [f'pump_o{si}_{i}' for si in range(_BRAM_PUMP_READS)]
+                    for o in outs:
+                        lines.append(f'wire [{w_out - 1}:0] {o};')
+                    bws = [widths[sol.ops[u['members'][0]].id0] for u, _ in full]
+                    offs = [o for _, o in full]
+                    addrs = [f'v{sol.ops[u["members"][0]].id0}' for u, _ in full]
+                    module_parameters = [*bws, w_out, depth, *offs[1:], f'"{name}"']
+                    module_ports = ['clk', 'clk2x', *addrs, *outs]
+                    lines.append(
+                        f'lookup_table_bram_pumped #({",".join(map(str, module_parameters))}) '
+                        f'op_pump_{i} ({", ".join(module_ports)});')
+                    sliced: set[int] = set()
+                    for si, (unit, _off) in enumerate(slots):
+                        offset = 0
+                        for idx in unit['members']:
+                            bw_idx = widths[idx]
+                            if idx not in sliced:
+                                sliced.add(idx)
+                                lines.append(
+                                    f'assign v{idx}[{bw_idx - 1}:0] = {outs[si]}[{offset + bw_idx - 1}:{offset}];')
+                            offset += bw_idx
+                    continue
 
                 if i in tdp_owner:
                     pair = tdp_owner[i]
@@ -659,6 +697,10 @@ def comb_logic_gen(sol: CombLogic, fn_name: str, print_latency: bool = False, ti
     has_bram = bram and _has_bram_lookup(sol)
 
     clk_port = ['    input clk,'] if has_bram else []
+    if has_bram and BRAM_PUMP_MODE:
+        _w = [sum(op.qint.kif) for op in sol.ops]
+        if _bram_emit_maps(sol, _w, sol.ref_count, True)[4]:
+            clk_port.append('    input clk2x,')
     fn_signature = [
         '// verilator lint_off UNUSEDSIGNAL',
         f'module {fn_name} (',
@@ -707,6 +749,12 @@ def table_mem_gen(sol: CombLogic, bram: bool = True) -> dict[str, str]:
     for i, op in enumerate(sol.ops):
         if not op.opcode == 8:
             continue
+        if i in pump_owner:
+            name, memfile = get_pump_table_name_memfile(sol, pump_owner[i], widths)
+            mem_files[name] = memfile
+            continue
+        if i in pump_skip:
+            continue  # emitted with the pumped owner's combined memfile
         if i in tdp_owner:
             name, memfile = get_tdp_table_name_memfile(sol, tdp_owner[i], widths)
             mem_files[name] = memfile
