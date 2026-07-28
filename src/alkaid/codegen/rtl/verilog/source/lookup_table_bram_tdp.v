@@ -15,7 +15,8 @@ module lookup_table_bram_tdp #(
     parameter BW_OUT  = 18,
     parameter DEPTH    = (1 << BW_IN_A) + (1 << BW_IN_B),
     parameter OFFSET_B = (1 << BW_IN_A),
-    parameter MEM_FILE = "table.mem"
+    parameter MEM_FILE = "table.mem",
+    parameter DELAY = 0  // extra output stages
 )(
     input clk,
     input  [BW_IN_A-1:0] addr_a,
@@ -23,6 +24,9 @@ module lookup_table_bram_tdp #(
     output [BW_OUT-1:0] out_a,
     output [BW_OUT-1:0] out_b
 );
+
+wire [BW_OUT-1:0] pre_a;
+wire [BW_OUT-1:0] pre_b;
 
 `ifdef VERILATOR
 
@@ -40,8 +44,8 @@ always @(posedge clk) begin
 end
 /* verilator lint_on WIDTHTRUNC */
 /* verilator lint_on WIDTHEXPAND */
-assign out_a = out_a_r;
-assign out_b = out_b_r;
+assign pre_a = out_a_r;
+assign pre_b = out_b_r;
 
 `else
 
@@ -64,13 +68,34 @@ xpm_memory_dprom #(
 ) rom (
     .sleep(1'b0),
     .clka(clk), .rsta(1'b0), .ena(1'b1), .regcea(1'b1),
-    .addra(xaddr_a), .douta(out_a),
+    .addra(xaddr_a), .douta(pre_a),
     .injectsbiterra(1'b0), .injectdbiterra(1'b0),
     .clkb(clk), .rstb(1'b0), .enb(1'b1), .regceb(1'b1),
-    .addrb(xaddr_b), .doutb(out_b),
+    .addrb(xaddr_b), .doutb(pre_b),
     .injectsbiterrb(1'b0), .injectdbiterrb(1'b0)
 );
 
 `endif
+
+generate
+if (DELAY > 0) begin : g_delay
+    reg [BW_OUT-1:0] pipe_a [0:DELAY-1];
+    reg [BW_OUT-1:0] pipe_b [0:DELAY-1];
+    integer t;
+    always @(posedge clk) begin
+        pipe_a[0] <= pre_a;
+        pipe_b[0] <= pre_b;
+        for (t = 1; t < DELAY; t = t + 1) begin
+            pipe_a[t] <= pipe_a[t-1];
+            pipe_b[t] <= pipe_b[t-1];
+        end
+    end
+    assign out_a = pipe_a[DELAY-1];
+    assign out_b = pipe_b[DELAY-1];
+end else begin : g_nodelay
+    assign out_a = pre_a;
+    assign out_b = pre_b;
+end
+endgenerate
 
 endmodule

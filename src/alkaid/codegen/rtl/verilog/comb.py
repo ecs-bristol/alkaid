@@ -422,6 +422,8 @@ def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency:
     # BRAM emission plan: SDP packed groups and TDP pairs
     packed_owner, packed_members, tdp_owner, tdp_skip, pump_owner, pump_skip, fabric = \
         _bram_emit_maps(sol, widths, ref_count, bram)
+    # Align unpumped outputs with pumped lookups in this stage.
+    _dly = f',{_BRAM_PUMP_STAGE_DELAY - 1}' if (BRAM_PUMP_MODE and pump_owner) else ''
 
     for i, op in enumerate(ops):
         if ref_count[i] == 0:
@@ -588,7 +590,7 @@ def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency:
                     lines.append(f'wire [{w_out - 1}:0] {out_a};')
                     lines.append(f'wire [{w_out - 1}:0] {out_b};')
                     lines.append(
-                        f'lookup_table_bram_tdp #({bw_a},{bw_b},{w_out},{pair["depth"]},{pair["offset_b"]},"{name}") '
+                        f'lookup_table_bram_tdp #({bw_a},{bw_b},{w_out},{pair["depth"]},{pair["offset_b"]},"{name}"{_dly}) '
                         f'op_tdp_{i} (clk, v{sol.ops[ga[0]].id0}, v{sol.ops[gb[0]].id0}, {out_a}, {out_b});')
                     for grp, src in ((ga, out_a), (gb, out_b)):
                         offset = 0
@@ -610,7 +612,7 @@ def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency:
                     for idx in group:
                         lines.append(f'wire [{widths[idx] - 1}:0] v{idx};')
                     lines.append(f'wire [{total_bw - 1}:0] {packed_v};')
-                    lines.append(f'lookup_table_bram #({bw0},{total_bw},"{name}") op_packed_{i} (clk, {addr}, {packed_v});')
+                    lines.append(f'lookup_table_bram #({bw0},{total_bw},"{name}"{_dly}) op_packed_{i} (clk, {addr}, {packed_v});')
                     offset = 0
                     for idx in group:
                         bw_idx = widths[idx]
@@ -620,7 +622,7 @@ def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency:
 
                 if bram and _uses_bram(bw0_actual) and i not in fabric:
                     name = get_table_name_memfile(sol, op)[0]
-                    line = f'{_def} lookup_table_bram #({bw0_actual},{bw},"{name}") op_{i} (clk, v{op.id0}, {v});'
+                    line = f'{_def} lookup_table_bram #({bw0_actual},{bw},"{name}"{_dly}) op_{i} (clk, v{op.id0}, {v});'
                 else:
                     name = get_table_name_memfile(sol, op)[0]
                     line = f'{_def} lookup_table #({bw0_actual},{bw},"{name}") op_{i} (v{op.id0}, {v});'
@@ -663,7 +665,7 @@ def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency:
 
 
 def output_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], register_non_bram_outputs: bool = False,
-               fabric: set[int] | None = None) -> list[str]:
+               fabric: set[int] | None = None, register_depth: int = 1) -> list[str]:
     fabric = fabric or set()
     lines = []
     op_widths = [sum(op.qint.kif) for op in sol.ops]
@@ -681,10 +683,14 @@ def output_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], register_no
         assert not sol.out_negs[i]
         source = f'v{idx}[{bw - 1}:0]'
         if register_non_bram_outputs and (idx in fabric or not _is_bram_lookup_op(sol.ops, op_widths, idx)):
-            reg_name = f'model_out_delay_{i}'
-            lines.append(f'reg [{bw - 1}:0] {reg_name};')
-            lines.append(f'assign model_out[{i0}:{i1}] = {reg_name};')
-            lines.append(f'always @(posedge clk) begin {reg_name} <= {source}; end')
+            n_regs = register_depth
+            regs = [f'model_out_delay_{i}'] if n_regs == 1 else \
+                [f'model_out_delay_{i}_{t}' for t in range(n_regs)]
+            for r in regs:
+                lines.append(f'reg [{bw - 1}:0] {r};')
+            lines.append(f'assign model_out[{i0}:{i1}] = {regs[-1]};')
+            chain = [f'{regs[0]} <= {source};'] + [f'{regs[t]} <= {regs[t - 1]};' for t in range(1, n_regs)]
+            lines.append(f'always @(posedge clk) begin {" ".join(chain)} end')
         else:
             lines.append(f'assign model_out[{i0}:{i1}] = {source};')
     return lines
@@ -695,12 +701,14 @@ def comb_logic_gen(sol: CombLogic, fn_name: str, print_latency: bool = False, ti
     out_bits = sol.out_kifs.sum()
 
     has_bram = bram and _has_bram_lookup(sol)
-
-    clk_port = ['    input clk,'] if has_bram else []
+    has_pump = False
     if has_bram and BRAM_PUMP_MODE:
         _w = [sum(op.qint.kif) for op in sol.ops]
-        if _bram_emit_maps(sol, _w, sol.ref_count, True)[4]:
-            clk_port.append('    input clk2x,')
+        has_pump = bool(_bram_emit_maps(sol, _w, sol.ref_count, True)[4])
+
+    clk_port = ['    input clk,'] if has_bram else []
+    if has_pump:
+        clk_port.append('    input clk2x,')
     fn_signature = [
         '// verilator lint_off UNUSEDSIGNAL',
         f'module {fn_name} (',
@@ -715,7 +723,9 @@ def comb_logic_gen(sol: CombLogic, fn_name: str, print_latency: bool = False, ti
     ssa_lines = ssa_gen(sol, neg_repo=neg_repo, print_latency=print_latency, bram=bram)
     _op_widths = [sum(op.qint.kif) for op in sol.ops]
     *_, _fabric = _bram_emit_maps(sol, _op_widths, sol.ref_count, bram)
-    output_lines = output_gen(sol, neg_repo, register_non_bram_outputs=has_bram, fabric=_fabric)
+    register_depth = _BRAM_PUMP_STAGE_DELAY if has_pump else 1
+    output_lines = output_gen(sol, neg_repo, register_non_bram_outputs=has_bram,
+                              fabric=_fabric, register_depth=register_depth)
 
     indent = '    '
     base_indent = '\n'
