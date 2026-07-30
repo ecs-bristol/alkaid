@@ -78,10 +78,23 @@ std::enable_if_t<CONFIG_T::II != 0> _inference(T *c_inp, T *c_out, size_t n_samp
             write_input<CONFIG_T::N_inp, bw_in>(dut->model_inp, in_int.data());
         }
 
-        dut->clk = 0;
-        dut->eval();
-        dut->clk = 1;
-        dut->eval();
+        if constexpr (CONFIG_T::has_clk2x) {
+            dut->clk2x = 0;
+            dut->eval();
+            dut->clk = 0;
+            dut->clk2x = 1;
+            dut->eval();
+            dut->clk2x = 0;
+            dut->eval();
+            dut->clk = 1;
+            dut->clk2x = 1;
+            dut->eval();
+        } else {
+            dut->clk = 0;
+            dut->eval();
+            dut->clk = 1;
+            dut->eval();
+        }
 
         if (t_inp >= CONFIG_T::latency && t_out % CONFIG_T::II == 0) {
             read_output<CONFIG_T::N_out, bw_out>(dut->model_out, out_int.data());

@@ -18,7 +18,8 @@ from ...types import CombLogic, Pipeline
 from .. import rtl
 
 
-def binder_gen(csol: Pipeline | CombLogic, module_name: str, II: int = 1, latency_extra: int = 0):
+def binder_gen(csol: Pipeline | CombLogic, module_name: str, II: int = 1, latency_extra: int = 0,
+               has_clk2x: bool = False):
     k_in_max, i_in_max, f_in_max = csol.inp_kifs.max(axis=1)
     k_out_max, i_out_max, f_out_max = csol.out_kifs.max(axis=1)
     if isinstance(csol, CombLogic):
@@ -42,6 +43,7 @@ struct {module_name}_config {{
     static const int f_out = {f_out_max};
     static const size_t II = {II};
     static const size_t latency = {latency};
+    static const bool has_clk2x = {int(has_clk2x)};
     typedef V{module_name} dut_t;
 }};
 
@@ -193,7 +195,7 @@ class RTLModel:
             else:
                 from .verilog import comb_logic_gen
 
-        from .verilog.comb import _has_bram_lookup, table_mem_gen
+        from .verilog.comb import _BRAM_PUMP_STAGE_DELAY, _stage_bram_usage, table_mem_gen
 
         (self._path / 'src/static').mkdir(parents=True, exist_ok=True)
         (self._path / 'sim').mkdir(exist_ok=True)
@@ -235,6 +237,8 @@ class RTLModel:
                 memfiles = {}
 
             # Timing constraint
+            bram_usage = [_stage_bram_usage(stage) for stage in self._pipe.solutions]
+            any_pump = any(has_pump for _, has_pump in bram_usage)
             for fmt in ('xdc', 'sdc'):
                 with open(self.__src_root / f'common_source/template.{fmt}') as f:
                     constraint = f.read()
@@ -243,15 +247,25 @@ class RTLModel:
                 constraint = constraint.replace('$::env(UNCERTAINITY_HOLD)', str(self._clock_uncertainty))
                 constraint = constraint.replace('$::env(DELAY_MAX)', str(self._io_delay_minmax[1]))
                 constraint = constraint.replace('$::env(DELAY_MIN)', str(self._io_delay_minmax[0]))
+                if any_pump and fmt == 'xdc':
+                    constraint += (
+                        '\n# 2x fabric clock for pumped BRAM primitives\n'
+                        'create_clock -period [expr {$clock_period / 2.0}] '
+                        '-name sys_clk2x [get_ports {clk2x}]\n'
+                        'set_clock_uncertainty -setup $uncertainty_setup [get_clocks sys_clk2x]\n'
+                        'set_clock_uncertainty -hold $uncertainty_hold [get_clocks sys_clk2x]\n')
                 with open(self._path / f'src/{self._prj_name}.{fmt}', 'w') as f:
                     f.write(constraint)
 
             # C++ binder w/ HDL wrapper for uniform bw.
-            bram_latency_extra = sum(1 for sol in self._pipe.solutions if _has_bram_lookup(sol))
-            binder = binder_gen(self._pipe, f'{self._prj_name}_wrapper', 1, bram_latency_extra)
+            bram_latency_extra = sum(
+                (_BRAM_PUMP_STAGE_DELAY if has_pump else 1)
+                for has_bram, has_pump in bram_usage if has_bram)
+            binder = binder_gen(self._pipe, f'{self._prj_name}_wrapper', 1, bram_latency_extra, any_pump)
 
             # Verilog IO wrapper (non-uniform bw to uniform one, clk passthrough)
-            io_wrapper = generate_io_wrapper(self._pipe, self._prj_name, True)
+            wrapper_options = {'clk2x': any_pump} if flavor == 'verilog' else {}
+            io_wrapper = generate_io_wrapper(self._pipe, self._prj_name, True, **wrapper_options)
         else:  # Comb
             assert isinstance(self._comb, CombLogic)
 

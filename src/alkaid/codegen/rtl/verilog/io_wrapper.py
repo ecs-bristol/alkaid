@@ -59,7 +59,7 @@ def hetero_io_map(qints: list[QInterval], merge: bool = False):
     return regular, hetero, pads, (width_regular, width_packed)
 
 
-def generate_io_wrapper(sol: CombLogic | Pipeline, module_name: str, pipelined: bool = False):
+def generate_io_wrapper(sol: CombLogic | Pipeline, module_name: str, pipelined: bool = False, clk2x: bool = False):
     reg_in, het_in, _, shape_in = hetero_io_map(sol.inp_qint, merge=True)
     reg_out, het_out, pad_out, shape_out = hetero_io_map(sol.out_qint, merge=True)
 
@@ -88,6 +88,9 @@ def generate_io_wrapper(sol: CombLogic | Pipeline, module_name: str, pipelined: 
     if pipelined:
         clk_and_rst_inp = '\n   input clk,'
         clk_and_rst_bind = '\n        .clk(clk),'
+        if clk2x:
+            clk_and_rst_inp += '\n   input clk2x,'
+            clk_and_rst_bind += '\n        .clk2x(clk2x),'
 
     return f"""`timescale 1 ns / 1 ps
 

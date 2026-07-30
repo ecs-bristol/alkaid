@@ -21,15 +21,16 @@ def _is_bram_lookup_op(ops: list[Op], widths: list[int], idx: int) -> bool:
     return op.opcode == 8 and op.id0 >= 0 and _uses_bram(widths[op.id0])
 
 
-def _has_bram_lookup(sol: CombLogic) -> bool:
+def _stage_bram_usage(sol: CombLogic) -> tuple[bool, bool]:
     widths = [sum(op.qint.kif) for op in sol.ops]
     ref_count = sol.ref_count
     if not any(_is_bram_lookup_op(sol.ops, widths, i) for i in range(len(sol.ops)) if ref_count[i] > 0):
-        return False
+        return False, False
     _, _, tdp_owner, _, pump_owner, _, fabric = _bram_emit_maps(sol, widths, ref_count, True)
-    return bool(tdp_owner) or bool(pump_owner) or any(
+    has_bram = bool(tdp_owner) or bool(pump_owner) or any(
         _is_bram_lookup_op(sol.ops, widths, i) and i not in fabric
         for i in range(len(sol.ops)) if ref_count[i] > 0)
+    return has_bram, bool(pump_owner)
 
 
 def gen_memfile(sol: CombLogic, op: Op) -> str:
@@ -700,11 +701,7 @@ def comb_logic_gen(sol: CombLogic, fn_name: str, print_latency: bool = False, ti
     inp_bits = sol.inp_kifs.sum()
     out_bits = sol.out_kifs.sum()
 
-    has_bram = bram and _has_bram_lookup(sol)
-    has_pump = False
-    if has_bram and BRAM_PUMP_MODE:
-        _w = [sum(op.qint.kif) for op in sol.ops]
-        has_pump = bool(_bram_emit_maps(sol, _w, sol.ref_count, True)[4])
+    has_bram, has_pump = _stage_bram_usage(sol) if bram else (False, False)
 
     clk_port = ['    input clk,'] if has_bram else []
     if has_pump:

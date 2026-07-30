@@ -1,5 +1,5 @@
 from ....types import Pipeline
-from .comb import _has_bram_lookup, comb_logic_gen
+from .comb import _stage_bram_usage, comb_logic_gen
 
 
 def pipeline_logic_gen(
@@ -19,9 +19,13 @@ def pipeline_logic_gen(
     registers = [f'{reg_attr}reg [{width - 1}:0] stage{i}_inp;' for i, width in enumerate(inp_bits)]
     wires = [f'wire [{width - 1}:0] stage{i}_out;' for i, width in enumerate(out_bits)]
 
+    bram_usage = [_stage_bram_usage(stage) for stage in csol.solutions]
+    any_pump = any(has_pump for _, has_pump in bram_usage)
     comb_logic = []
-    for i, s in enumerate(csol.solutions):
-        clk_bind = '.clk(clk), ' if _has_bram_lookup(s) else ''
+    for i, (s, (has_bram, has_pump)) in enumerate(zip(csol.solutions, bram_usage)):
+        clk_bind = '.clk(clk), ' if has_bram else ''
+        if has_pump:
+            clk_bind += '.clk2x(clk2x), '
         comb_logic.append(f'{name}_stage{i} stage{i} ({clk_bind}.model_inp(stage{i}_inp), .model_out(stage{i}_out));')
 
     serial_logic = ['stage0_inp <= model_inp;']
@@ -32,8 +36,9 @@ def pipeline_logic_gen(
     sep0 = '\n    '
     sep1 = '\n        '
 
+    clk2x_port = '\n    input clk2x,' if any_pump else ''
     module = f"""module {name} (
-    input clk,
+    input clk,{clk2x_port}
     input [{inp_bits[0] - 1}:0] model_inp,
     output reg [{out_bits[-1] - 1}:0] model_out
 );
