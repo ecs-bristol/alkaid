@@ -139,6 +139,8 @@ class ReplayGetItem(ReplayOperationBase):
     def call(self, x: FVArray, key) -> FVArray:
         if isinstance(key, list) and isinstance(key[0], slice):
             key = tuple(key)
+        if isinstance(key, tuple) and len(key) > len(x.shape) and key[0] == slice(None):
+            key = key[1:]
         return x[key]
 
 

@@ -131,6 +131,22 @@ def _bram_units(sol: CombLogic, widths: list[int], ref_count) -> list[dict]:
     return units
 
 
+def _eligible_bram_units(sol: CombLogic, widths: list[int], ref_count) -> tuple[list[dict], set[int]]:
+    units = _bram_units(sol, widths, ref_count)
+    fabric: set[int] = set()
+    if BRAM_MIN_LUT_SAVING <= 0:
+        return units, fabric
+
+    kept = []
+    for unit in units:
+        saving = (1 << max(unit['m'] - 6, 0)) * unit['W']
+        if saving < BRAM_MIN_LUT_SAVING:
+            fabric.update(unit['members'])
+        else:
+            kept.append(unit)
+    return kept, fabric
+
+
 def _tiles_single(m: int, W: int) -> float:
     """Estimated Block-RAM tiles a lone (SDP) unit costs, best shape from the
     SDP menu, cascading in depth and width when the unit exceeds one primitive."""
@@ -359,17 +375,7 @@ def get_tdp_table_name_memfile(sol: CombLogic, pair: dict, widths: list[int]) ->
 def _bram_emit_maps(sol: CombLogic, widths: list[int], ref_count, bram: bool):
     if not bram:
         return {}, {}, {}, set(), {}, set(), set()
-    units = _bram_units(sol, widths, ref_count)
-    fabric: set[int] = set()
-    if BRAM_MIN_LUT_SAVING > 0:
-        kept = []
-        for u in units:
-            saving = (1 << max(u['m'] - 6, 0)) * u['W']
-            if saving < BRAM_MIN_LUT_SAVING:
-                fabric.update(u['members'])
-            else:
-                kept.append(u)
-        units = kept
+    units, fabric = _eligible_bram_units(sol, widths, ref_count)
     if BRAM_ENABLE_TDP:
         sdp, pairs = plan_bram_configs(sol, units, widths)
     else:

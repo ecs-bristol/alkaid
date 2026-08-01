@@ -215,6 +215,25 @@ class RTLModel:
         self._comb.save(self._path / 'model/comb.json.gz')
 
         if self._pipe is not None:  # Pipeline
+            bram_usage = [_stage_bram_usage(stage) for stage in self._pipe.solutions]
+            absorb = [False] * len(bram_usage)
+            pipeline_options = {}
+            if flavor == 'verilog':
+                from .verilog import pipeline as pipeline_codegen
+
+                bram_plan = pipeline_codegen.absorption_plan(self._pipe, self._clock_period)
+                bram_usage, absorb = bram_plan
+                pipeline_options['bram_plan'] = bram_plan
+            any_pump = any(has_pump for _, has_pump in bram_usage)
+            bram_latency_extra = 0
+            for i, (has_bram, has_pump) in enumerate(bram_usage):
+                if not has_bram:
+                    continue
+                if has_pump:
+                    bram_latency_extra += _BRAM_PUMP_STAGE_DELAY
+                elif i == len(bram_usage) - 1 or not absorb[i + 1]:
+                    bram_latency_extra += 1
+
             if not self._place_holder:
                 # Main logic
                 codes = pipeline_logic_gen(
@@ -223,6 +242,7 @@ class RTLModel:
                     print_latency=self._print_latency,
                     comb_logic_gen_fn=comb_logic_gen,
                     no_shreg=no_shreg,
+                    **pipeline_options,
                 )
 
                 # Table memory files
@@ -237,8 +257,6 @@ class RTLModel:
                 memfiles = {}
 
             # Timing constraint
-            bram_usage = [_stage_bram_usage(stage) for stage in self._pipe.solutions]
-            any_pump = any(has_pump for _, has_pump in bram_usage)
             for fmt in ('xdc', 'sdc'):
                 with open(self.__src_root / f'common_source/template.{fmt}') as f:
                     constraint = f.read()
@@ -258,9 +276,6 @@ class RTLModel:
                     f.write(constraint)
 
             # C++ binder w/ HDL wrapper for uniform bw.
-            bram_latency_extra = sum(
-                (_BRAM_PUMP_STAGE_DELAY if has_pump else 1)
-                for has_bram, has_pump in bram_usage if has_bram)
             binder = binder_gen(self._pipe, f'{self._prj_name}_wrapper', 1, bram_latency_extra, any_pump)
 
             # Verilog IO wrapper (non-uniform bw to uniform one, clk passthrough)
@@ -311,7 +326,7 @@ class RTLModel:
         _metadata['adder_size'] = _comb.adder_size
         _metadata['carry_size'] = _comb.carry_size
         if self._pipe is not None:
-            _metadata['latency'] = len(self._pipe[0])
+            _metadata['latency'] = len(self._pipe[0]) + bram_latency_extra
             _metadata['reg_bits'] = self._pipe.reg_bits
             _metadata['clock_period'] = self._clock_period
             _metadata['latency_cutoff'] = self._latency_cutoff

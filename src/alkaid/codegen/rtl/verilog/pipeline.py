@@ -1,5 +1,31 @@
+import numpy as np
+
 from ....types import Pipeline
 from .comb import _stage_bram_usage, comb_logic_gen
+
+
+_BRAM_TCO_NS = 1.5
+_TRACE_DEPTH_NS = 0.35
+
+
+def _stage_depth(sol) -> float:
+    output_latency = float(np.max(sol.out_latency))
+    input_latency = float(np.max(sol.inp_latency)) if np.size(sol.inp_latency) else 0.0
+    return output_latency - input_latency
+
+
+def absorption_plan(csol: Pipeline, clock_ns: float):
+    usage = [_stage_bram_usage(stage) for stage in csol.solutions]
+    absorb = [False] * len(usage)
+    depth_budget = (clock_ns - _BRAM_TCO_NS) / _TRACE_DEPTH_NS
+    for i in range(1, len(usage)):
+        has_bram, has_pump = usage[i - 1]
+        if not has_bram or has_pump:
+            continue
+        if _stage_depth(csol.solutions[i]) > depth_budget:
+            continue
+        absorb[i] = True
+    return usage, absorb
 
 
 def pipeline_logic_gen(
@@ -9,27 +35,47 @@ def pipeline_logic_gen(
     timescale: str | None = '`timescale 1 ns / 1 ps',
     comb_logic_gen_fn=None,
     no_shreg: bool = False,
+    bram_plan: tuple[list[tuple[bool, bool]], list[bool]] | None = None,
 ):
     comb_logic_gen_fn = comb_logic_gen_fn or comb_logic_gen
     N = len(csol.solutions)
     inp_bits = [sol.inp_kifs.sum() for sol in csol.solutions]
     out_bits = inp_bits[1:] + [csol.out_kifs.sum()]
 
+    if bram_plan is None:
+        bram_usage = [_stage_bram_usage(stage) for stage in csol.solutions]
+        absorb = [False] * len(bram_usage)
+    else:
+        bram_usage, absorb = bram_plan
+    any_pump = any(has_pump for _, has_pump in bram_usage)
+
     reg_attr = '(* shreg_extract = "no" *) ' if no_shreg else ''
-    registers = [f'{reg_attr}reg [{width - 1}:0] stage{i}_inp;' for i, width in enumerate(inp_bits)]
+    registers = [
+        f'wire [{width - 1}:0] stage{i}_inp;'
+        if absorb[i]
+        else f'{reg_attr}reg [{width - 1}:0] stage{i}_inp;'
+        for i, width in enumerate(inp_bits)
+    ]
     wires = [f'wire [{width - 1}:0] stage{i}_out;' for i, width in enumerate(out_bits)]
 
-    bram_usage = [_stage_bram_usage(stage) for stage in csol.solutions]
-    any_pump = any(has_pump for _, has_pump in bram_usage)
     comb_logic = []
-    for i, (s, (has_bram, has_pump)) in enumerate(zip(csol.solutions, bram_usage)):
+    for i, (has_bram, has_pump) in enumerate(bram_usage):
         clk_bind = '.clk(clk), ' if has_bram else ''
         if has_pump:
             clk_bind += '.clk2x(clk2x), '
         comb_logic.append(f'{name}_stage{i} stage{i} ({clk_bind}.model_inp(stage{i}_inp), .model_out(stage{i}_out));')
+    comb_logic += [
+        f'assign stage{i}_inp = stage{i - 1}_out;'
+        for i in range(1, N)
+        if absorb[i]
+    ]
 
     serial_logic = ['stage0_inp <= model_inp;']
-    serial_logic += [f'stage{i}_inp <= stage{i - 1}_out;' for i in range(1, N)]
+    serial_logic += [
+        f'stage{i}_inp <= stage{i - 1}_out;'
+        for i in range(1, N)
+        if not absorb[i]
+    ]
 
     serial_logic += [f'model_out <= stage{N - 1}_out;']
 
