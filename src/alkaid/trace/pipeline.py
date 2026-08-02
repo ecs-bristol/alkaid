@@ -1,3 +1,4 @@
+import heapq
 from math import ceil
 
 import numpy as np
@@ -37,6 +38,101 @@ def _bram_aware_split_idxs(
     split_idxs = np.searchsorted(stage, np.arange(n_stages + 1), side='left').tolist()
     split_idxs[-1] = len(ops)
     return split_idxs
+
+
+def _boundary_data(comb: CombLogic):
+    """Return live bits and the latest live value at each possible cut."""
+    ops = comb.ops
+    n = len(ops)
+    widths = [sum(op.qint.kif) for op in ops]
+    last_use = [-1] * n
+    first_use = [n + 1] * n
+    for consumer, op in enumerate(ops):
+        for producer in op.input_ids:
+            if producer >= 0:
+                last_use[producer] = max(last_use[producer], consumer)
+                first_use[producer] = min(first_use[producer], consumer)
+    for producer in comb.out_idxs:
+        if producer >= 0:
+            last_use[producer] = n
+
+    remove_at: list[list[int]] = [[] for _ in range(n + 2)]
+    for producer, end in enumerate(last_use):
+        if ops[producer].opcode != 5 and end >= producer + 1:
+            remove_at[end + 1].append(producer)
+
+    live_bits = [0] * (n + 1)
+    level = [0.0] * (n + 1)
+    active_bits = 0
+    latest: list[tuple[float, int]] = []
+    for cut in range(1, n + 1):
+        for producer in remove_at[cut]:
+            active_bits -= widths[producer]
+        producer = cut - 1
+        if ops[producer].opcode != 5 and last_use[producer] >= cut:
+            active_bits += widths[producer]
+            heapq.heappush(latest, (-float(ops[producer].latency), producer))
+        while latest and last_use[latest[0][1]] < cut:
+            heapq.heappop(latest)
+        live_bits[cut] = active_bits
+        level[cut] = -latest[0][0] if latest else 0.0
+    return live_bits, level, first_use
+
+
+def _bram_dp_split_idxs(
+    comb: CombLogic,
+    latency_cutoff: float,
+    bram_ops: frozenset[int],
+) -> list[int]:
+    """Choose contiguous pipeline cuts with BRAM latency included."""
+    ops = comb.ops
+    n = len(ops)
+    live_bits, level, first_use = _boundary_data(comb)
+    latencies = np.asarray([float(op.latency) for op in ops])
+    candidates = {0, n}
+    candidates.update(
+        i for i in range(1, n)
+        if not np.isclose(latencies[i], latencies[i - 1])
+    )
+    candidates.update(first_use[i] for i in bram_ops if first_use[i] <= n)
+    candidates = sorted(candidates)
+
+    max_depth = latency_cutoff
+    input_bits = int(sum(sum(q.kif) for q in comb.inp_qint))
+    best: dict[int, tuple[int, int, float, tuple[int, ...]]] = {
+        0: (0, input_bits, 0.0, (0,))
+    }
+
+    for end_pos in range(1, len(candidates)):
+        end = candidates[end_pos]
+        for start in candidates[:end_pos]:
+            depth = max(level[end] - level[start], 0.0)
+            if depth > max_depth + 1e-9:
+                continue
+            stage_brams = [i for i in bram_ops if start <= i < end]
+            if any(first_use[i] < end for i in stage_brams):
+                continue
+            current_bram = bool(stage_brams)
+            previous = best.get(start)
+            if previous is None:
+                continue
+            cycles, state_bits, old_max, cuts = previous
+            candidate = (
+                cycles + 1 + int(current_bram),
+                state_bits + (0 if start == 0 else live_bits[start]),
+                max(old_max, depth),
+                cuts + (end,),
+            )
+            winner = best.get(end)
+            if winner is None or candidate[:3] < winner[:3]:
+                best[end] = candidate
+
+    result = best.get(n)
+    if result is None:
+        raise RuntimeError(
+            f'no contiguous BRAM-aware partition fits depth {max_depth:.3f}'
+        )
+    return list(result[3])
 
 
 def _index_remap(op: Op, idx_map: dict[int, int]) -> Op:
@@ -92,6 +188,12 @@ def to_pipeline(comb: CombLogic, n_stages: int | None = None, latency_cutoff: fl
     lat_cutoffs = np.linspace(0, _latency, n_stages + 1)[1:]
     bram_ops = _selected_bram_ops(comb)
     if bram_ops:
+        from alkaid.codegen.rtl.verilog import comb as rtl_comb
+
+    if bram_ops and latency_cutoff is not None and not getattr(rtl_comb, 'BRAM_PUMP_MODE', False):
+        split_idxs = _bram_dp_split_idxs(comb, latency_cutoff, bram_ops)
+        n_stages = len(split_idxs) - 1
+    elif bram_ops:
         natural_stage = np.searchsorted(lat_cutoffs, latencies, side='left')
         split_idxs = _bram_aware_split_idxs(comb, natural_stage, bram_ops)
         n_stages = len(split_idxs) - 1
