@@ -83,6 +83,7 @@ def _bram_dp_split_idxs(
     comb: CombLogic,
     latency_cutoff: float,
     bram_ops: frozenset[int],
+    absorb_depth_budget: float | None = None,
 ) -> list[int]:
     """Choose contiguous pipeline cuts with BRAM latency included."""
     ops = comb.ops
@@ -99,12 +100,16 @@ def _bram_dp_split_idxs(
 
     max_depth = latency_cutoff
     input_bits = int(sum(sum(q.kif) for q in comb.inp_qint))
-    best: dict[int, tuple[int, int, float, tuple[int, ...]]] = {
-        0: (0, input_bits, 0.0, (0,))
+    best: dict[
+        tuple[int, bool],
+        tuple[int, int, float, tuple[int, ...]],
+    ] = {
+        (0, False): (0, input_bits, 0.0, (0,))
     }
 
     for end_pos in range(1, len(candidates)):
         end = candidates[end_pos]
+        winners = {}
         for start in candidates[:end_pos]:
             depth = max(level[end] - level[start], 0.0)
             if depth > max_depth + 1e-9:
@@ -113,25 +118,45 @@ def _bram_dp_split_idxs(
             if any(first_use[i] < end for i in stage_brams):
                 continue
             current_bram = bool(stage_brams)
-            previous = best.get(start)
-            if previous is None:
-                continue
-            cycles, state_bits, old_max, cuts = previous
-            candidate = (
-                cycles + 1 + int(current_bram),
-                state_bits + (0 if start == 0 else live_bits[start]),
-                max(old_max, depth),
-                cuts + (end,),
-            )
-            winner = best.get(end)
-            if winner is None or candidate[:3] < winner[:3]:
-                best[end] = candidate
+            for previous_bram in (False, True):
+                previous = best.get((start, previous_bram))
+                if previous is None:
+                    continue
+                cycles, state_bits, old_max, cuts = previous
+                absorbed = (
+                    previous_bram
+                    and absorb_depth_budget is not None
+                    and depth <= absorb_depth_budget + 1e-9
+                )
+                candidate = (
+                    cycles + 1 + int(previous_bram and not absorbed),
+                    state_bits + (0 if start == 0 or absorbed else live_bits[start]),
+                    max(old_max, depth),
+                    cuts + (end,),
+                )
+                winner = winners.get(current_bram)
+                if winner is None or candidate[:3] < winner[:3]:
+                    winners[current_bram] = candidate
+        for current_bram, winner in winners.items():
+            best[end, current_bram] = winner
 
-    result = best.get(n)
-    if result is None:
+    finals = []
+    for last_bram in (False, True):
+        value = best.get((n, last_bram))
+        if value is None:
+            continue
+        cycles, state_bits, old_max, cuts = value
+        finals.append((
+            cycles + int(last_bram),
+            state_bits,
+            old_max,
+            cuts,
+        ))
+    if not finals:
         raise RuntimeError(
             f'no contiguous BRAM-aware partition fits depth {max_depth:.3f}'
         )
+    result = min(finals, key=lambda value: value[:3])
     return list(result[3])
 
 
@@ -152,7 +177,13 @@ def _index_remap(op: Op, idx_map: dict[int, int]) -> Op:
     return Op(id0, id1, op.opcode, data, op.qint, op.latency, op.cost)
 
 
-def to_pipeline(comb: CombLogic, n_stages: int | None = None, latency_cutoff: float | None = None, verbose=True) -> Pipeline:
+def to_pipeline(
+    comb: CombLogic,
+    n_stages: int | None = None,
+    latency_cutoff: float | None = None,
+    verbose=True,
+    bram_absorb_depth_budget: float | None = None,
+) -> Pipeline:
     """Split a `CombLogic` program into latency-balanced pipeline stages.
 
     Exactly one of `n_stages` and `latency_cutoff` must be specified. The
@@ -169,6 +200,9 @@ def to_pipeline(comb: CombLogic, n_stages: int | None = None, latency_cutoff: fl
         from the total operation latency.
     verbose : bool
         Whether to print the latency cutoffs used for splitting.
+    bram_absorb_depth_budget : float | None
+        Maximum successor-stage depth that can share a cycle with a BRAM
+        output register. If None, BRAM boundaries are not absorbed.
 
     Returns
     -------
@@ -190,8 +224,17 @@ def to_pipeline(comb: CombLogic, n_stages: int | None = None, latency_cutoff: fl
     if bram_ops:
         from alkaid.codegen.rtl.verilog import comb as rtl_comb
 
-    if bram_ops and latency_cutoff is not None and not getattr(rtl_comb, 'BRAM_PUMP_MODE', False):
-        split_idxs = _bram_dp_split_idxs(comb, latency_cutoff, bram_ops)
+    if (
+        bram_ops
+        and latency_cutoff is not None
+        and not getattr(rtl_comb, 'BRAM_PUMP_MODE', False)
+    ):
+        split_idxs = _bram_dp_split_idxs(
+            comb,
+            latency_cutoff,
+            bram_ops,
+            absorb_depth_budget=bram_absorb_depth_budget,
+        )
         n_stages = len(split_idxs) - 1
     elif bram_ops:
         natural_stage = np.searchsorted(lat_cutoffs, latencies, side='left')

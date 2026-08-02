@@ -156,8 +156,19 @@ class RTLModel:
         if (latency_cutoff > 0 or n_stages > 0) and self._pipe is None:
             _latency_cutoff = latency_cutoff if latency_cutoff > 0 else None
             _n_stages = n_stages if n_stages > 0 else None
+            bram_absorb_depth_budget = None
+            if self._flavor == 'verilog':
+                from .verilog.pipeline import absorption_depth_budget
+
+                bram_absorb_depth_budget = absorption_depth_budget(clock_period)
             assert isinstance(comb_logic, CombLogic)
-            self._pipe = to_pipeline(comb_logic, _n_stages, _latency_cutoff, verbose=False)
+            self._pipe = to_pipeline(
+                comb_logic,
+                _n_stages,
+                _latency_cutoff,
+                verbose=False,
+                bram_absorb_depth_budget=bram_absorb_depth_budget,
+            )
 
         if self._pipe is not None:
             # get actual latency cutoff

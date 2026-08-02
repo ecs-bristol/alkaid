@@ -8,6 +8,10 @@ _BRAM_TCO_NS = 1.5
 _TRACE_DEPTH_NS = 0.35
 
 
+def absorption_depth_budget(clock_ns: float) -> float:
+    return (clock_ns - _BRAM_TCO_NS) / _TRACE_DEPTH_NS
+
+
 def _stage_depth(sol) -> float:
     output_latency = float(np.max(sol.out_latency))
     input_latency = float(np.max(sol.inp_latency)) if np.size(sol.inp_latency) else 0.0
@@ -17,7 +21,7 @@ def _stage_depth(sol) -> float:
 def absorption_plan(csol: Pipeline, clock_ns: float):
     usage = [_stage_bram_usage(stage) for stage in csol.solutions]
     absorb = [False] * len(usage)
-    depth_budget = (clock_ns - _BRAM_TCO_NS) / _TRACE_DEPTH_NS
+    depth_budget = absorption_depth_budget(clock_ns)
     for i in range(1, len(usage)):
         has_bram, has_pump = usage[i - 1]
         if not has_bram or has_pump:
