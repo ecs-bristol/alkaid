@@ -10,6 +10,10 @@ from ....types import CombLogic, Op
 BRAM_MIN_ADDRESS_BITS = 7
 # Maximum width of packed BRAM
 BRAM_PACK_MAX_WIDTH = 36
+# Minimum estimated LUT saving; 0 admits every address-eligible table
+BRAM_MIN_LUT_SAVING = 16
+# Explicit lookup keys replace threshold selection when set
+BRAM_SELECTION: frozenset[str] | None = None
 
 
 def _uses_bram(bw_in: int) -> bool:
@@ -58,6 +62,24 @@ def get_table_name_memfile(sol: CombLogic, op: Op) -> tuple[str, str]:
     return f'table_{str(uuid)}.mem', memfile
 
 
+def selection_key(sol: CombLogic, idx: int) -> str | None:
+    if sol.lookup_tables is None or sol.ops[idx].opcode != 8:
+        return None
+    table = sol.lookup_tables[sol.ops[idx].data]
+    if table.pack_key is None:
+        return None
+    return f'{table.spec.hash}:{table.pack_key}'
+
+
+def _selected(sol: CombLogic, idx: int) -> bool:
+    if BRAM_SELECTION is None:
+        return True
+    key = selection_key(sol, idx)
+    if key is None:
+        raise RuntimeError(f'lookup at op {idx} has no BRAM selection key')
+    return key in BRAM_SELECTION
+
+
 def _bram_pack_groups(sol: CombLogic, widths: list[int], ref_count) -> list[list[int]]:
     groups: dict[tuple, list[int]] = {}
     for i, op in enumerate(sol.ops):
@@ -65,6 +87,8 @@ def _bram_pack_groups(sol: CombLogic, widths: list[int], ref_count) -> list[list
             continue
         bw_in = widths[op.id0]
         if not _uses_bram(bw_in):
+            continue
+        if not _selected(sol, i):
             continue
 
         pack_key = None
@@ -112,11 +136,6 @@ BRAM_SDP_CONFIGS = (
     (512, 36, 0.5), (1024, 18, 0.5), (2048, 9, 0.5), (4096, 4, 0.5),    # RAMB18
     (512, 72, 1.0), (1024, 36, 1.0), (2048, 18, 1.0), (4096, 9, 1.0),   # RAMB36
 )
-# Eligibility: word is mapped to BRAM only if 2**(m-6) * W >= BRAM_MIN_LUT_SAVING
-# 0 admits every m>=BRAM_MIN_ADDRESS_BITS word
-BRAM_MIN_LUT_SAVING = 16
-
-
 def _bram_units(sol: CombLogic, widths: list[int], ref_count) -> list[dict]:
     packed = _bram_pack_groups(sol, widths, ref_count)
     in_group = {i for g in packed for i in g}
@@ -126,25 +145,26 @@ def _bram_units(sol: CombLogic, widths: list[int], ref_count) -> list[dict]:
                       'W': sum(widths[i] for i in g)})
     for i, op in enumerate(sol.ops):
         if (op.opcode == 8 and op.id0 >= 0 and ref_count[i] > 0
-                and _uses_bram(widths[op.id0]) and i not in in_group):
+                and _uses_bram(widths[op.id0]) and i not in in_group
+                and _selected(sol, i)):
             units.append({'members': [i], 'm': widths[op.id0], 'W': widths[i]})
     return units
 
 
 def _eligible_bram_units(sol: CombLogic, widths: list[int], ref_count) -> tuple[list[dict], set[int]]:
     units = _bram_units(sol, widths, ref_count)
-    fabric: set[int] = set()
-    if BRAM_MIN_LUT_SAVING <= 0:
-        return units, fabric
+    if BRAM_SELECTION is None and BRAM_MIN_LUT_SAVING > 0:
+        units = [unit for unit in units
+                 if (1 << max(unit['m'] - 6, 0)) * unit['W'] >= BRAM_MIN_LUT_SAVING]
 
-    kept = []
-    for unit in units:
-        saving = (1 << max(unit['m'] - 6, 0)) * unit['W']
-        if saving < BRAM_MIN_LUT_SAVING:
-            fabric.update(unit['members'])
-        else:
-            kept.append(unit)
-    return kept, fabric
+    emitted = {idx for unit in units for idx in unit['members']}
+    fabric = {
+        i for i in range(len(sol.ops))
+        if ref_count[i] > 0
+        and _is_bram_lookup_op(sol.ops, widths, i)
+        and i not in emitted
+    }
+    return units, fabric
 
 
 def _tiles_single(m: int, W: int) -> float:
