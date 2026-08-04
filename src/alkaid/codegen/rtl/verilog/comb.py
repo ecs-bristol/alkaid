@@ -3,6 +3,8 @@ from math import ceil, log2
 from uuid import UUID
 
 import numpy as np
+from scipy.optimize import Bounds, LinearConstraint, milp
+from scipy.sparse import coo_array
 
 from ....types import CombLogic, Op
 
@@ -126,6 +128,7 @@ def _bram_pack_groups(sol: CombLogic, widths: list[int], ref_count) -> list[list
 BRAM_TDP_PORT_WIDTH = 18      # base mode: bits per TDP port on a RAMB18 (1024x18)
 BRAM_TDP_DEPTH = 1024
 BRAM_ENABLE_TDP = True
+BRAM_PAIRING_PLANNER = 'greedy'
 
 BRAM_TDP_CONFIGS = (
     (1024, 18, 0.5), (2048, 9, 0.5),                    # RAMB18
@@ -199,9 +202,12 @@ def plan_bram_configs(sol: CombLogic, units: list[dict], widths: list[int]) -> t
     Every candidate pair is scored over the TDP config menu (RAMB18/RAMB36 x
     depth/width modes, content-shared or stacked) by the tiles it SAVES vs
     both units going single.
-    Greedy matching takes the highest-value pairs first and never pairs at zero
-    or negative value. Unpaired units fall back to SDP.
+    Pairing is either greedy by tile saving or an integer programme minimizing
+    total tile use. Pairs with zero or negative savings are omitted.
     """
+    if not units:
+        return [], []
+
     for u in units:
         u['sig'] = sha256(_unit_memfile(sol, u, widths).encode('utf-8')).hexdigest()
         u['tiles1'] = _tiles_single(u['m'], u['W'])
@@ -211,18 +217,54 @@ def plan_bram_configs(sol: CombLogic, units: list[dict], widths: list[int]) -> t
             meta = _pair_config(units[a], units[b])
             if meta is None:
                 continue
-            value = units[a]['tiles1'] + units[b]['tiles1'] - meta['tiles']
-            if value > 1e-9:
-                cands.append((value, a, b, meta))
-    cands.sort(key=lambda c: (-c[0], c[1], c[2]))
-    used = [False] * len(units)
-    pairs: list[dict] = []
-    for value, a, b, meta in cands:
-        if used[a] or used[b]:
-            continue
-        used[a] = used[b] = True
-        pairs.append({'a': units[a], 'b': units[b], **meta})
-    sdp = [u for i, u in enumerate(units) if not used[i]]
+            if meta['tiles'] < units[a]['tiles1'] + units[b]['tiles1'] - 1e-9:
+                cands.append((a, b, meta))
+
+    if BRAM_PAIRING_PLANNER == 'greedy':
+        cands.sort(key=lambda c: (
+            c[2]['tiles'] - units[c[0]]['tiles1'] - units[c[1]]['tiles1'],
+            c[0], c[1],
+        ))
+        used = [False] * len(units)
+        pairs = []
+        for a, b, meta in cands:
+            if used[a] or used[b]:
+                continue
+            used[a] = used[b] = True
+            pairs.append({'a': units[a], 'b': units[b], **meta})
+        return [unit for i, unit in enumerate(units) if not used[i]], pairs
+    if BRAM_PAIRING_PLANNER != 'ilp':
+        raise ValueError(f'unknown BRAM pairing planner: {BRAM_PAIRING_PLANNER}')
+
+    n_units = len(units)
+    n_variables = n_units + len(cands)
+    rows = list(range(n_units))
+    cols = list(range(n_units))
+    data = [1.0] * n_units
+    for pair_idx, (a, b, _) in enumerate(cands, start=n_units):
+        rows.extend((a, b))
+        cols.extend((pair_idx, pair_idx))
+        data.extend((1.0, 1.0))
+
+    objective = np.asarray(
+        [unit['tiles1'] for unit in units] + [meta['tiles'] for _, _, meta in cands]
+    )
+    assignment = coo_array((data, (rows, cols)), shape=(n_units, n_variables))
+    result = milp(
+        objective,
+        integrality=np.ones(n_variables),
+        bounds=Bounds(0, 1),
+        constraints=LinearConstraint(assignment, 1, 1),
+    )
+    if not result.success:
+        raise RuntimeError(result.message)
+
+    sdp = [unit for i, unit in enumerate(units) if result.x[i] > 0.5]
+    pairs = [
+        {'a': units[a], 'b': units[b], **meta}
+        for selected, (a, b, meta) in zip(result.x[n_units:], cands)
+        if selected > 0.5
+    ]
     return sdp, pairs
 
 
