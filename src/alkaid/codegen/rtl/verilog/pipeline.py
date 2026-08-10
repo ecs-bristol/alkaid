@@ -90,7 +90,7 @@ def pipeline_logic_gen(
     module = f"""module {name} (
     input clk,{clk2x_port}
     input [{inp_bits[0] - 1}:0] model_inp,
-    output reg [{out_bits[-1] - 1}:0] model_out
+    {reg_attr}output reg [{out_bits[-1] - 1}:0] model_out
 );
 
     {sep0.join(registers)}

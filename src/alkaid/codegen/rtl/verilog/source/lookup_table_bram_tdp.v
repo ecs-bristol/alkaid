@@ -79,8 +79,8 @@ xpm_memory_dprom #(
 
 generate
 if (DELAY > 0) begin : g_delay
-    reg [BW_OUT-1:0] pipe_a [0:DELAY-1];
-    reg [BW_OUT-1:0] pipe_b [0:DELAY-1];
+    (* shreg_extract = "no" *) reg [BW_OUT-1:0] pipe_a [0:DELAY-1];
+    (* shreg_extract = "no" *) reg [BW_OUT-1:0] pipe_b [0:DELAY-1];
     integer t;
     always @(posedge clk) begin
         pipe_a[0] <= pre_a;

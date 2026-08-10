@@ -756,7 +756,7 @@ def output_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], register_no
             regs = [f'model_out_delay_{i}'] if n_regs == 1 else \
                 [f'model_out_delay_{i}_{t}' for t in range(n_regs)]
             for r in regs:
-                lines.append(f'reg [{bw - 1}:0] {r};')
+                lines.append(f'(* shreg_extract = "no" *) reg [{bw - 1}:0] {r};')
             lines.append(f'assign model_out[{i0}:{i1}] = {regs[-1]};')
             chain = [f'{regs[0]} <= {source};'] + [f'{regs[t]} <= {regs[t - 1]};' for t in range(1, n_regs)]
             lines.append(f'always @(posedge clk) begin {" ".join(chain)} end')
