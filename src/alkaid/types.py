@@ -581,6 +581,7 @@ class Pipeline(NamedTuple):
     """Initiation-interval-one pipeline represented as cascaded `CombLogic` stages."""
 
     solutions: tuple[CombLogic, ...]
+    dsp_ops: tuple[tuple[int, ...], ...] = ()
 
     def __call__(self, inp: list | np.ndarray | tuple, quantize=False, debug=False):
         out = np.asarray(inp)

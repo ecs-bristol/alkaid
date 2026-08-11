@@ -5,9 +5,64 @@ import numpy as np
 
 from alkaid.types import CombLogic, Op, Pipeline
 
-from .passes import canonical_sort, dead_code_elimin
+from .passes import canonical_sort
+from .passes.dce import dead_code_elimin_with_map
 
 _BRAM_STAGE_DELAY = 1
+_DSP_ACCUMULATOR_DELAY = 1.25
+_DSP_ACCUMULATOR_MIN_WIDTH = 8
+_DSP_ACCUMULATOR_MAX_WIDTH = 48
+
+
+def _adder_width(comb: CombLogic, idx: int) -> int:
+    op = comb.ops[idx]
+    p0 = comb.ops[op.id0].qint
+    p1 = comb.ops[op.id1].qint
+    k0, _, f0 = p0.kif
+    k1, _, f1 = p1.kif
+    shift = int(op.data) + f0 - f1
+    in0_need = sum(p0.kif) - shift if shift < 0 else sum(p0.kif)
+    in1_need = sum(p1.kif) + shift if shift > 0 else sum(p1.kif)
+    extra = int(k0 != k1) * (int(op.opcode == 1) + 1)
+    extra += int(op.opcode == 1 and k0 == k1)
+    return max(in0_need, in1_need) + extra + 1
+
+
+def _dsp_accumulator_ops(comb: CombLogic) -> frozenset[int]:
+    """Find add/sub nodes reducing lookup results from the same layer."""
+    lookup_terms = [0] * len(comb.ops)
+    layers: list[frozenset[str | None]] = [frozenset() for _ in comb.ops]
+    selected = set()
+    for i, op in enumerate(comb.ops):
+        if op.opcode == 8:
+            lookup_terms[i] = 1
+            pack_key = (
+                comb.lookup_tables[op.data].pack_key
+                if comb.lookup_tables is not None else None
+            )
+            layer = pack_key.split(':', 1)[0] if pack_key else None
+            layers[i] = frozenset((layer,))
+            continue
+        if op.opcode in (-2, 2, 3, 4):
+            if op.id0 >= 0:
+                lookup_terms[i] = lookup_terms[op.id0]
+                layers[i] = layers[op.id0]
+            continue
+        if op.opcode not in (0, 1):
+            continue
+        left = lookup_terms[op.id0]
+        right = lookup_terms[op.id1]
+        lookup_terms[i] = min(left + right, 2)
+        layers[i] = layers[op.id0] | layers[op.id1]
+        if (
+            left
+            and right
+            and len(layers[i]) == 1
+            and None not in layers[i]
+            and _DSP_ACCUMULATOR_MIN_WIDTH <= _adder_width(comb, i) <= _DSP_ACCUMULATOR_MAX_WIDTH
+        ):
+            selected.add(i)
+    return frozenset(selected)
 
 
 def _selected_bram_ops(comb: CombLogic) -> frozenset[int]:
@@ -160,6 +215,77 @@ def _bram_dp_split_idxs(
     return list(result[3])
 
 
+def _dependency_partition(
+    comb: CombLogic,
+    latency_cutoff: float,
+    bram_ops: frozenset[int],
+    dsp_ops: frozenset[int],
+):
+    delays = []
+    for i, op in enumerate(comb.ops):
+        if op.opcode in (-1, 5) or i in bram_ops:
+            delays.append(0.0)
+        elif i in dsp_ops:
+            delays.append(_DSP_ACCUMULATOR_DELAY)
+        else:
+            parent_latency = max(
+                (float(comb.ops[p].latency) for p in op.input_ids if p >= 0),
+                default=0.0,
+            )
+            delays.append(max(float(op.latency) - parent_latency, 0.0))
+
+    stages: list[int] = []
+    arrivals: list[float] = []
+    registered = bram_ops | dsp_ops
+    for i, op in enumerate(comb.ops):
+        parents = [p for p in op.input_ids if p >= 0]
+        stage = max(
+            (stages[p] + int(p in registered) for p in parents),
+            default=0,
+        )
+        while True:
+            arrival = max(
+                (arrivals[p] for p in parents if stages[p] == stage),
+                default=0.0,
+            ) + delays[i]
+            if arrival <= latency_cutoff + 1e-9 or delays[i] > latency_cutoff:
+                break
+            stage += 1
+        stages.append(stage)
+        arrivals.append(arrival)
+
+    occupied = {stage: new for new, stage in enumerate(sorted(set(stages)))}
+    stages = [occupied[stage] for stage in stages]
+    order = sorted(range(len(comb.ops)), key=lambda i: (stages[i], i))
+    index_map = {old: new for new, old in enumerate(order)}
+    ops = [_index_remap(comb.ops[old], index_map) for old in order]
+    reordered = CombLogic(
+        comb.shape,
+        comb.inp_shifts,
+        [index_map[i] if i >= 0 else -1 for i in comb.out_idxs],
+        comb.out_shifts,
+        comb.out_negs,
+        ops,
+        comb.carry_size,
+        comb.adder_size,
+        comb.lookup_tables,
+    )
+    ordered_stages = [stages[i] for i in order]
+    split_idxs = [0]
+    split_idxs.extend(
+        i for i in range(1, len(order))
+        if ordered_stages[i] != ordered_stages[i - 1]
+    )
+    split_idxs.append(len(order))
+    return (
+        reordered,
+        split_idxs,
+        [arrivals[i] for i in order],
+        frozenset(index_map[i] for i in bram_ops),
+        frozenset(index_map[i] for i in dsp_ops),
+    )
+
+
 def _index_remap(op: Op, idx_map: dict[int, int]) -> Op:
     if op.opcode == -1:
         return op
@@ -183,6 +309,7 @@ def to_pipeline(
     latency_cutoff: float | None = None,
     verbose=True,
     bram_absorb_depth_budget: float | None = None,
+    dsp_accumulators: bool = False,
 ) -> Pipeline:
     """Split a `CombLogic` program into latency-balanced pipeline stages.
 
@@ -203,6 +330,9 @@ def to_pipeline(
     bram_absorb_depth_budget : float | None
         Maximum successor-stage depth that can share a cycle with a BRAM
         output register. If None, BRAM boundaries are not absorbed.
+    dsp_accumulators : bool
+        Map lookup-reduction adders to DSPs and schedule their consumers in
+        following stages.
 
     Returns
     -------
@@ -221,10 +351,22 @@ def to_pipeline(
     assert n_stages > 0, 'Number of stages must be greater than 0.'
     lat_cutoffs = np.linspace(0, _latency, n_stages + 1)[1:]
     bram_ops = _selected_bram_ops(comb)
-    if bram_ops:
+    dsp_ops = _dsp_accumulator_ops(comb) if dsp_accumulators else frozenset()
+    local_latencies = None
+    if bram_ops or dsp_ops:
         from alkaid.codegen.rtl.verilog import comb as rtl_comb
 
-    if (
+    if dsp_ops:
+        if getattr(rtl_comb, 'BRAM_PUMP_MODE', False):
+            raise NotImplementedError('DSP scheduling does not support pumped BRAM stages')
+        effective_cutoff = (
+            latency_cutoff if latency_cutoff is not None else _latency / n_stages
+        )
+        comb, split_idxs, local_latencies, bram_ops, dsp_ops = _dependency_partition(
+            comb, effective_cutoff, bram_ops, dsp_ops
+        )
+        n_stages = len(split_idxs) - 1
+    elif (
         bram_ops
         and latency_cutoff is not None
         and not getattr(rtl_comb, 'BRAM_PUMP_MODE', False)
@@ -269,7 +411,8 @@ def to_pipeline(
             _op = comb.ops[gi]
             index_map[gi] = i
             if _op.opcode != 5:
-                ops.append(Op(inp_idx, -1, -1, 0, _op.qint, _op.latency, 0))
+                latency = 0.0 if local_latencies is not None else _op.latency
+                ops.append(Op(inp_idx, -1, -1, 0, _op.qint, latency, 0))
                 inp_idx += 1
             else:
                 ops.append(_op)  # const copy
@@ -278,6 +421,8 @@ def to_pipeline(
         global_base_idx = split_idxs[ii]
         local_base_idx = len(ext_req_idx[ii])
         for i, op in enumerate(_ops):
+            if local_latencies is not None:
+                op = op._replace(latency=local_latencies[global_base_idx + i])
             ops.append(_index_remap(op, index_map))
             index_map[global_base_idx + i] = local_base_idx + i
         staged_ops_remap.append(ops)
@@ -286,6 +431,7 @@ def to_pipeline(
     # const vars copied to individual stages
 
     combs: list[CombLogic] = []
+    stage_dsp_ops: list[tuple[int, ...]] = []
     for ii, ops in enumerate(staged_ops_remap):
         if ii == 0:
             inp_shifts = comb.inp_shifts
@@ -316,6 +462,14 @@ def to_pipeline(
             adder_size=comb.adder_size,
             lookup_tables=comb.lookup_tables,
         )
-        combs.append(dead_code_elimin(_comb))
+        _comb, dce_map = dead_code_elimin_with_map(_comb)
+        start, end = split_idxs[ii], split_idxs[ii + 1]
+        local_dsp = tuple(
+            dce_map[index_map[i]]
+            for i in sorted(dsp_ops)
+            if start <= i < end and index_map[i] in dce_map
+        )
+        combs.append(_comb)
+        stage_dsp_ops.append(local_dsp)
 
-    return Pipeline(tuple(combs))
+    return Pipeline(tuple(combs), tuple(stage_dsp_ops) if dsp_ops else ())

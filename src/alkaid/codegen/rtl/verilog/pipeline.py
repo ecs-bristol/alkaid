@@ -110,6 +110,15 @@ endmodule
     ret: dict[str, str] = {}
     for i, s in enumerate(csol.solutions):
         stage_name = f'{name}_stage{i}'
-        ret[stage_name] = comb_logic_gen_fn(s, stage_name, print_latency=print_latency, timescale=timescale)
+        options = {}
+        if csol.dsp_ops:
+            options['dsp_ops'] = frozenset(csol.dsp_ops[i])
+        ret[stage_name] = comb_logic_gen_fn(
+            s,
+            stage_name,
+            print_latency=print_latency,
+            timescale=timescale,
+            **options,
+        )
     ret[name] = module
     return ret

@@ -43,8 +43,7 @@ def remap_table_idxs(ops: list[Op], tables: tuple[LookupTable, ...] | None):
     return new_ops, tuple(new_tables)
 
 
-def dead_code_elimin(comb: CombLogic, keep_dead_inputs=False) -> CombLogic:
-    "dead code elimination"
+def _dead_code_elimin(comb: CombLogic, keep_dead_inputs=False):
     dead = np.ones(len(comb.ops), dtype=bool)
     for idx in comb.out_idxs:
         if idx < 0:
@@ -65,13 +64,13 @@ def dead_code_elimin(comb: CombLogic, keep_dead_inputs=False) -> CombLogic:
             dead[id_c] = False
 
     new_idxs = np.cumsum(~dead) - 1
-    idx_map = {int(i): int(new_idxs[i]) for i in range(len(comb.ops))}
+    idx_map = {int(i): int(new_idxs[i]) for i in range(len(comb.ops)) if not dead[i]}
     new_ops = [_index_remap(op, idx_map) for i, op in enumerate(comb.ops) if not dead[i]]
     new_out_idxs = [idx_map[idx] if idx >= 0 else -1 for idx in comb.out_idxs]
 
     new_ops, new_tables = remap_table_idxs(new_ops, comb.lookup_tables)
 
-    return CombLogic(
+    result = CombLogic(
         comb.shape,
         comb.inp_shifts,
         new_out_idxs,
@@ -82,3 +81,13 @@ def dead_code_elimin(comb: CombLogic, keep_dead_inputs=False) -> CombLogic:
         comb.adder_size,
         new_tables,
     )
+    return result, idx_map
+
+
+def dead_code_elimin(comb: CombLogic, keep_dead_inputs=False) -> CombLogic:
+    "dead code elimination"
+    return _dead_code_elimin(comb, keep_dead_inputs)[0]
+
+
+def dead_code_elimin_with_map(comb: CombLogic, keep_dead_inputs=False):
+    return _dead_code_elimin(comb, keep_dead_inputs)

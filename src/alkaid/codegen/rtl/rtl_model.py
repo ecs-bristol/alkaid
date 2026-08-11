@@ -106,6 +106,7 @@ class RTLModel:
         clock_period: float = 5,
         clock_uncertainty: float = 0.1,
         io_delay_minmax: tuple[float, float] = (0.2, 0.4),
+        dsp_accumulators: bool = False,
     ):
         """Generate an RTL project and optional compiled emulator from `CombLogic`.
 
@@ -135,6 +136,8 @@ class RTLModel:
             Clock uncertainty in ns used in default OOC scripts. Default is 0.1.
         io_delay_minmax : tuple[float, float], optional
             Minimum and maximum IO delay in ns used in default OOC scripts. Default is (0.2, 0.4).
+        dsp_accumulators : bool, optional
+            Map eligible lookup reductions to DSPs. Default is False.
         """
         self._flavor = flavor.lower()
         self._comb = comb_logic
@@ -168,6 +171,7 @@ class RTLModel:
                 _latency_cutoff,
                 verbose=False,
                 bram_absorb_depth_budget=bram_absorb_depth_budget,
+                dsp_accumulators=dsp_accumulators,
             )
 
         if self._pipe is not None:

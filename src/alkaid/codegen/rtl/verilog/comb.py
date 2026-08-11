@@ -477,7 +477,13 @@ def _bram_emit_maps(sol: CombLogic, widths: list[int], ref_count, bram: bool):
     return packed_owner, packed_members, tdp_owner, tdp_skip, pump_owner, pump_skip, fabric
 
 
-def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency: bool = False, bram: bool = True) -> list[str]:
+def ssa_gen(
+    sol: CombLogic,
+    neg_repo: dict[int, tuple[int, str]],
+    print_latency: bool = False,
+    bram: bool = True,
+    dsp_ops: frozenset[int] = frozenset(),
+) -> list[str]:
     ops = sol.ops
     kifs = [op.qint.kif for op in ops]
     widths = list(map(sum, kifs))
@@ -523,7 +529,10 @@ def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency:
                 v0, v1 = f'v{op.id0}[{bw0 - 1}:0]', f'v{op.id1}[{bw1 - 1}:0]'
                 dlsbs = max(f0, f1 - op.data) - kifs[i][2]
 
-                line = f'{_def} shift_adder #({bw0},{bw1},{s0},{s1},{bw},{dlsbs},{shift},{op.opcode}) op_{i} ({v0},{v1},{v});'
+                params = f'{bw0},{bw1},{s0},{s1},{bw},{dlsbs},{shift},{op.opcode}'
+                if i in dsp_ops:
+                    params += ',"yes"'
+                line = f'{_def} shift_adder #({params}) op_{i} ({v0},{v1},{v});'
 
             case 2:  # ReLU
                 lsb_bias = kifs[op.id0][2] - kifs[i][2]
@@ -765,7 +774,14 @@ def output_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], register_no
     return lines
 
 
-def comb_logic_gen(sol: CombLogic, fn_name: str, print_latency: bool = False, timescale: str | None = None, bram: bool = True):
+def comb_logic_gen(
+    sol: CombLogic,
+    fn_name: str,
+    print_latency: bool = False,
+    timescale: str | None = None,
+    bram: bool = True,
+    dsp_ops: frozenset[int] = frozenset(),
+):
     inp_bits = sol.inp_kifs.sum()
     out_bits = sol.out_kifs.sum()
 
@@ -785,7 +801,13 @@ def comb_logic_gen(sol: CombLogic, fn_name: str, print_latency: bool = False, ti
     ]
 
     neg_repo: dict[int, tuple[int, str]] = {}
-    ssa_lines = ssa_gen(sol, neg_repo=neg_repo, print_latency=print_latency, bram=bram)
+    ssa_lines = ssa_gen(
+        sol,
+        neg_repo=neg_repo,
+        print_latency=print_latency,
+        bram=bram,
+        dsp_ops=dsp_ops,
+    )
     _op_widths = [sum(op.qint.kif) for op in sol.ops]
     *_, _fabric = _bram_emit_maps(sol, _op_widths, sol.ref_count, bram)
     register_depth = _BRAM_PUMP_STAGE_DELAY if has_pump else 1

@@ -1,5 +1,6 @@
 `timescale 1ns / 1ps
 
+// verilator lint_off UNUSEDPARAM
 
 module shift_adder #(
     parameter BW_INPUT0 = 32,
@@ -9,7 +10,8 @@ module shift_adder #(
     parameter BW_OUT = 32,
     parameter DROP_LSBS = 0,
     parameter SHIFT1 = 0,
-    parameter IS_SUB = 0
+    parameter IS_SUB = 0,
+    parameter USE_DSP = "no"
 ) (
     input [BW_INPUT0-1:0] in0,
     input [BW_INPUT1-1:0] in1,
@@ -30,7 +32,7 @@ module shift_adder #(
   // verilator lint_off UNUSEDSIGNAL
   wire [BW_ADD-1:0] in0_ext;
   wire [BW_ADD-1:0] in1_ext;
-  wire [BW_ADD-1:0] accum;
+  (* use_dsp = USE_DSP *) wire [BW_ADD-1:0] accum;
   // verilator lint_on UNUSEDSIGNAL
 
   generate
@@ -105,3 +107,4 @@ module shift_adder #(
   assign out = accum[BW_OUT-1+DROP_LSBS:DROP_LSBS];
 
 endmodule
+// verilator lint_on UNUSEDPARAM
