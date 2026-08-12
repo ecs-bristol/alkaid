@@ -1,3 +1,4 @@
+from functools import lru_cache
 from hashlib import sha256
 from math import ceil, log2
 from uuid import UUID
@@ -16,6 +17,7 @@ BRAM_PACK_MAX_WIDTH = 36
 BRAM_MIN_LUT_SAVING = 16
 # Explicit lookup keys replace threshold selection when set
 BRAM_SELECTION: frozenset[str] | None = None
+BRAM_PACKING_PLANNER = 'greedy'
 
 
 def _uses_bram(bw_in: int) -> bool:
@@ -82,7 +84,44 @@ def _selected(sol: CombLogic, idx: int) -> bool:
     return key in BRAM_SELECTION
 
 
+def _pack_widths_dp(m: int, item_widths: tuple[int, ...]) -> tuple[int, ...]:
+    subset_widths = [0] * (1 << len(item_widths))
+    for mask in range(1, len(subset_widths)):
+        bit = mask & -mask
+        subset_widths[mask] = subset_widths[mask ^ bit] + item_widths[bit.bit_length() - 1]
+
+    @lru_cache(maxsize=None)
+    def solve(mask: int):
+        if mask == 0:
+            return 0, ()
+
+        first = mask & -mask
+        rest = mask ^ first
+        best = None
+        subset = rest
+        while True:
+            word = first | subset
+            word_width = subset_widths[word]
+            if word_width <= BRAM_PACK_MAX_WIDTH:
+                tail_cost, tail = solve(mask ^ word)
+                words = (word,) + tail
+                cost = round(2 * _tiles_single(m, word_width)) + tail_cost
+                candidate = (cost, len(words))
+                if best is None or candidate < best[:2]:
+                    best = (*candidate, words)
+            if subset == 0:
+                break
+            subset = (subset - 1) & rest
+
+        return best[0], best[2]
+
+    return solve((1 << len(item_widths)) - 1)[1]
+
+
 def _bram_pack_groups(sol: CombLogic, widths: list[int], ref_count) -> list[list[int]]:
+    if BRAM_PACKING_PLANNER not in ('greedy', 'dp', 'joint'):
+        raise ValueError(f'unknown BRAM packing planner: {BRAM_PACKING_PLANNER}')
+
     groups: dict[tuple, list[int]] = {}
     for i, op in enumerate(sol.ops):
         if op.opcode != 8 or ref_count[i] == 0:
@@ -107,6 +146,16 @@ def _bram_pack_groups(sol: CombLogic, widths: list[int], ref_count) -> list[list
 
     packed_groups: list[list[int]] = []
     for group in groups.values():
+        if BRAM_PACKING_PLANNER in ('dp', 'joint'):
+            members = tuple(i for i in group if widths[i] <= BRAM_PACK_MAX_WIDTH)
+            if len(members) < 2:
+                continue
+            m = widths[sol.ops[members[0]].id0]
+            for mask in _pack_widths_dp(m, tuple(widths[i] for i in members)):
+                word = [members[i] for i in range(len(members)) if mask & (1 << i)]
+                if len(word) > 1:
+                    packed_groups.append(word)
+            continue
         group = sorted(group, key=lambda idx: widths[sol.ops[idx].id0], reverse=True)
         chunk: list[int] = []
         chunk_width = 0
@@ -196,21 +245,10 @@ def _pair_config(ua: dict, ub: dict) -> dict | None:
     return best
 
 
-def plan_bram_configs(sol: CombLogic, units: list[dict], widths: list[int]) -> tuple[list[dict], list[dict]]:
-    """Assign BRAM units to SDP, or pair two into one TDP primitive.
-
-    Every candidate pair is scored over the TDP config menu (RAMB18/RAMB36 x
-    depth/width modes, content-shared or stacked) by the tiles it SAVES vs
-    both units going single.
-    Pairing is either greedy by tile saving or an integer programme minimizing
-    total tile use. Pairs with zero or negative savings are omitted.
-    """
+def _match_bram_configs(units: list[dict]) -> tuple[list[dict], list[dict]]:
     if not units:
         return [], []
 
-    for u in units:
-        u['sig'] = sha256(_unit_memfile(sol, u, widths).encode('utf-8')).hexdigest()
-        u['tiles1'] = _tiles_single(u['m'], u['W'])
     cands = []
     for a in range(len(units)):
         for b in range(a + 1, len(units)):
@@ -266,6 +304,64 @@ def plan_bram_configs(sol: CombLogic, units: list[dict], widths: list[int]) -> t
         if selected > 0.5
     ]
     return sdp, pairs
+
+
+def _prepare_bram_units(sol: CombLogic, units: list[dict], widths: list[int]) -> None:
+    for unit in units:
+        unit['sig'] = sha256(_unit_memfile(sol, unit, widths).encode('utf-8')).hexdigest()
+        unit['tiles1'] = _tiles_single(unit['m'], unit['W'])
+
+
+def _refine_bram_plan(sol: CombLogic, units: list[dict], widths: list[int]) -> tuple[list[dict], list[dict]]:
+    sdp, pairs = _match_bram_configs(units)
+    current_cost = sum(unit['tiles1'] for unit in sdp) + sum(pair['tiles'] for pair in pairs)
+    split_units = {}
+
+    def make_unit(members: list[int], m: int) -> dict:
+        key = tuple(members)
+        if key not in split_units:
+            unit = {'members': members, 'm': m, 'W': sum(widths[i] for i in members)}
+            _prepare_bram_units(sol, [unit], widths)
+            split_units[key] = unit
+        return split_units[key]
+
+    while True:
+        best = None
+        for pos, unit in enumerate(units):
+            members = unit['members']
+            if len(members) < 2:
+                continue
+            rest = len(members) - 1
+            for subset in range(1 << rest):
+                left = [members[0]] + [members[i + 1] for i in range(rest) if subset & (1 << i)]
+                if len(left) == len(members):
+                    continue
+                left_set = set(left)
+                right = [member for member in members if member not in left_set]
+                split_cost = sum(
+                    _tiles_single(unit['m'], sum(widths[i] for i in part))
+                    for part in (left, right)
+                )
+                if split_cost > unit['tiles1'] + 1e-9:
+                    continue
+                split = [make_unit(part, unit['m']) for part in (left, right)]
+                trial = units[:pos] + split + units[pos + 1:]
+                trial_sdp, trial_pairs = _match_bram_configs(trial)
+                cost = (sum(item['tiles1'] for item in trial_sdp)
+                        + sum(pair['tiles'] for pair in trial_pairs))
+                if cost < current_cost - 1e-9 and (best is None or cost < best[0] - 1e-9):
+                    best = cost, trial, trial_sdp, trial_pairs
+        if best is None:
+            return sdp, pairs
+        current_cost, units, sdp, pairs = best
+
+
+def plan_bram_configs(sol: CombLogic, units: list[dict], widths: list[int]) -> tuple[list[dict], list[dict]]:
+    """Assign BRAM units to SDP or TDP primitives."""
+    _prepare_bram_units(sol, units, widths)
+    if BRAM_PACKING_PLANNER == 'joint':
+        return _refine_bram_plan(sol, units, widths)
+    return _match_bram_configs(units)
 
 
 _BRAM_PUMP_READS = 4
