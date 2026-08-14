@@ -573,6 +573,95 @@ def _bram_emit_maps(sol: CombLogic, widths: list[int], ref_count, bram: bool):
     return packed_owner, packed_members, tdp_owner, tdp_skip, pump_owner, pump_skip, fabric
 
 
+def _shift_adder_params(sol: CombLogic, idx: int, widths: list[int], kifs):
+    op = sol.ops[idx]
+    p0, p1 = kifs[op.id0], kifs[op.id1]
+    bw0, bw1 = widths[op.id0], widths[op.id1]
+    s0, f0, s1, f1 = int(p0[0]), p0[2], int(p1[0]), p1[2]
+    shift = int(op.data) + f0 - f1
+    dlsbs = max(f0, f1 - int(op.data)) - kifs[idx][2]
+    in0_need = bw0 - shift if shift < 0 else bw0
+    in1_need = bw1 + shift if shift > 0 else bw1
+    extra = int(s0 != s1) * (int(op.opcode == 1) + 1)
+    extra += int(op.opcode == 1 and s0 == s1)
+    add_width = max(in0_need, in1_need) + extra + 1
+    return bw0, bw1, s0, s1, widths[idx], dlsbs, shift, add_width
+
+
+def _dsp_simd_groups(sol: CombLogic, dsp_ops: frozenset[int]):
+    kifs = [op.qint.kif for op in sol.ops]
+    widths = list(map(sum, kifs))
+    buckets: dict[tuple[int, int], list[int]] = {}
+    for idx in sorted(dsp_ops):
+        op = sol.ops[idx]
+        if op.opcode not in (0, 1):
+            continue
+        add_width = _shift_adder_params(sol, idx, widths, kifs)[-1]
+        lane_width = 12 if add_width <= 12 else 24 if add_width <= 24 else 0
+        if lane_width:
+            buckets.setdefault((lane_width, op.opcode), []).append(idx)
+
+    groups = []
+    for (lane_width, opcode), members in buckets.items():
+        capacity = 48 // lane_width
+        for start in range(0, len(members), capacity):
+            group = tuple(members[start:start + capacity])
+            if len(group) > 1:
+                groups.append((lane_width, opcode, group))
+    return groups
+
+
+def _extend_simd_operand(name: str, width: int, signed: int,
+                         right_pad: int, lane_width: int) -> str:
+    left_pad = lane_width - width - right_pad
+    if left_pad < 0:
+        raise ValueError(f'{width}-bit operand does not fit {lane_width}-bit SIMD lane')
+    parts = []
+    if left_pad:
+        parts.append(f'{{{left_pad}{{{name}[{width - 1}]}}}}'
+                     if signed else f"{left_pad}'b0")
+    parts.append(name)
+    if right_pad:
+        parts.append(f"{right_pad}'b0")
+    return parts[0] if len(parts) == 1 else f'{{{", ".join(parts)}}}'
+
+
+def _simd_group_lines(sol: CombLogic, group_id: int, lane_width: int,
+                      opcode: int, members: tuple[int, ...], widths: list[int],
+                      kifs, print_latency: bool) -> list[str]:
+    capacity = 48 // lane_width
+    module = 'simd_adder_four12' if lane_width == 12 else 'simd_adder_two24'
+    prefix = f'simd_{group_id}'
+    ports = []
+    declarations = []
+    assignments = []
+    for lane in range(capacity):
+        if lane >= len(members):
+            out = f'{prefix}_unused{lane}'
+            declarations.append(f'wire [{lane_width - 1}:0] {out};')
+            ports.extend((f'.a{lane}({lane_width}\'b0)',
+                          f'.b{lane}({lane_width}\'b0)', f'.p{lane}({out})'))
+            continue
+        idx = members[lane]
+        op = sol.ops[idx]
+        bw0, bw1, s0, s1, bw, dlsbs, shift, _ = \
+            _shift_adder_params(sol, idx, widths, kifs)
+        a = _extend_simd_operand(f'v{op.id0}', bw0, s0,
+                                 -shift if shift < 0 else 0, lane_width)
+        b = _extend_simd_operand(f'v{op.id1}', bw1, s1,
+                                 shift if shift > 0 else 0, lane_width)
+        out = f'{prefix}_p{lane}'
+        declarations.append(f'wire [{bw - 1}:0] v{idx};')
+        declarations.append(f'wire [{lane_width - 1}:0] {out};')
+        ports.extend((f'.a{lane}({a})', f'.b{lane}({b})', f'.p{lane}({out})'))
+        line = f'assign v{idx}[{bw - 1}:0] = {out}[{bw - 1 + dlsbs}:{dlsbs}];'
+        if print_latency:
+            line += f' // {op.latency}'
+        assignments.append(line)
+    instance = f'{module} #({opcode}) op_{prefix} ({", ".join(ports)});'
+    return declarations + [instance] + assignments
+
+
 def ssa_gen(
     sol: CombLogic,
     neg_repo: dict[int, tuple[int, str]],
@@ -590,6 +679,11 @@ def ssa_gen(
     lines: list[str] = []
     ref_count = sol.ref_count
 
+    simd_groups = _dsp_simd_groups(sol, dsp_ops)
+    simd_members = {idx for _, _, members in simd_groups for idx in members}
+    simd_emit = {members[-1]: (group_id, lane_width, opcode, members)
+                 for group_id, (lane_width, opcode, members) in enumerate(simd_groups)}
+
     # BRAM emission plan: SDP packed groups and TDP pairs
     packed_owner, packed_members, tdp_owner, tdp_skip, pump_owner, pump_skip, fabric = \
         _bram_emit_maps(sol, widths, ref_count, bram)
@@ -605,6 +699,11 @@ def ssa_gen(
         _def = f'wire [{bw - 1}:0] v{i};'
         if bw == 0:
             continue
+        if i in simd_members:
+            if i in simd_emit:
+                lines.extend(_simd_group_lines(
+                    sol, *simd_emit[i], widths, kifs, print_latency))
+            continue
 
         match op.opcode:
             case -2:  # Negation
@@ -617,13 +716,9 @@ def ssa_gen(
                 line = f'{_def} assign {v} = model_inp[{i0}:{i1}];'
 
             case 0 | 1:  # Common a+/-b<<shift oprs
-                p0, p1 = kifs[op.id0], kifs[op.id1]  # precision -> keep_neg, integers (no sign), fractional
-
-                bw0, bw1 = widths[op.id0], widths[op.id1]  # width
-                s0, f0, s1, f1 = int(p0[0]), p0[2], int(p1[0]), p1[2]
-                shift = op.data + f0 - f1
+                bw0, bw1, s0, s1, bw, dlsbs, shift, _ = \
+                    _shift_adder_params(sol, i, widths, kifs)
                 v0, v1 = f'v{op.id0}[{bw0 - 1}:0]', f'v{op.id1}[{bw1 - 1}:0]'
-                dlsbs = max(f0, f1 - op.data) - kifs[i][2]
 
                 params = f'{bw0},{bw1},{s0},{s1},{bw},{dlsbs},{shift},{op.opcode}'
                 if i in dsp_ops:
