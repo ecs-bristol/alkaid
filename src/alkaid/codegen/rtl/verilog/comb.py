@@ -226,6 +226,33 @@ def _tiles_single(m: int, W: int) -> float:
     return min(ceil(rows / d) * ceil(W / w) * t for d, w, t in BRAM_SDP_CONFIGS)
 
 
+def packed_table_cost(address_bits: int, output_widths: tuple[int, ...]) -> tuple[int, float]:
+    """Return stored words and BRAM tiles for tables sharing one address."""
+    if BRAM_PACKING_PLANNER not in ('greedy', 'dp', 'joint'):
+        raise ValueError(f'unknown BRAM packing planner: {BRAM_PACKING_PLANNER}')
+    words = []
+    if BRAM_PACKING_PLANNER in ('dp', 'joint'):
+        packable = tuple(width for width in output_widths if width <= BRAM_PACK_MAX_WIDTH)
+        words.extend(width for width in output_widths if width > BRAM_PACK_MAX_WIDTH)
+        for mask in _pack_widths_dp(address_bits, packable):
+            words.append(sum(width for i, width in enumerate(packable) if mask & (1 << i)))
+    else:
+        current = 0
+        for width in output_widths:
+            if current and current + width > BRAM_PACK_MAX_WIDTH:
+                words.append(current)
+                current = 0
+            if width > BRAM_PACK_MAX_WIDTH:
+                words.append(width)
+            else:
+                current += width
+        if current:
+            words.append(current)
+
+    rows = 1 << address_bits
+    return rows * len(words), float(sum(_tiles_single(address_bits, width) for width in words))
+
+
 def _pair_config(ua: dict, ub: dict) -> dict | None:
     """Cheapest TDP configuration that fits units a and b in one primitive.
     """
