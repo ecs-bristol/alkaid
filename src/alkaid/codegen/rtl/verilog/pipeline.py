@@ -18,8 +18,12 @@ def _stage_depth(sol) -> float:
     return output_latency - input_latency
 
 
-def absorption_plan(csol: Pipeline, clock_ns: float):
-    usage = [_stage_bram_usage(stage) for stage in csol.solutions]
+def absorption_plan(
+    csol: Pipeline,
+    clock_ns: float,
+    usage: list[tuple[bool, bool]] | None = None,
+):
+    usage = usage or [_stage_bram_usage(stage) for stage in csol.solutions]
     absorb = [False] * len(usage)
     depth_budget = absorption_depth_budget(clock_ns)
     for i in range(1, len(usage)):

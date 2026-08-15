@@ -30,15 +30,7 @@ def _is_bram_lookup_op(ops: list[Op], widths: list[int], idx: int) -> bool:
 
 
 def _stage_bram_usage(sol: CombLogic) -> tuple[bool, bool]:
-    widths = [sum(op.qint.kif) for op in sol.ops]
-    ref_count = sol.ref_count
-    if not any(_is_bram_lookup_op(sol.ops, widths, i) for i in range(len(sol.ops)) if ref_count[i] > 0):
-        return False, False
-    _, _, tdp_owner, _, pump_owner, _, fabric = _bram_emit_maps(sol, widths, ref_count, True)
-    has_bram = bool(tdp_owner) or bool(pump_owner) or any(
-        _is_bram_lookup_op(sol.ops, widths, i) and i not in fabric
-        for i in range(len(sol.ops)) if ref_count[i] > 0)
-    return has_bram, bool(pump_owner)
+    return _stage_bram_plan(sol)[:2]
 
 
 def gen_memfile(sol: CombLogic, op: Op) -> str:
@@ -557,16 +549,13 @@ def get_tdp_table_name_memfile(sol: CombLogic, pair: dict, widths: list[int]) ->
     return f'tdp_table_{str(uuid)}.mem', memfile
 
 
-def _bram_emit_maps(sol: CombLogic, widths: list[int], ref_count, bram: bool):
-    if not bram:
-        return {}, {}, {}, set(), {}, set(), set()
+def _bram_configs(sol: CombLogic, widths: list[int], ref_count):
     units, fabric = _eligible_bram_units(sol, widths, ref_count)
     if BRAM_ENABLE_TDP:
         sdp, pairs = plan_bram_configs(sol, units, widths)
     else:
         sdp, pairs = units, []
-    pump_owner: dict[int, dict] = {}
-    pump_skip: set[int] = set()
+    pumps = []
     if BRAM_PUMP_MODE and BRAM_ENABLE_TDP:
         items, passthrough = plan_pumped_quads(sdp, pairs)
         sdp, pairs = list(passthrough), []
@@ -585,13 +574,35 @@ def _bram_emit_maps(sol: CombLogic, widths: list[int], ref_count, bram: bool):
                               'offset_b': 1 << a['m'],
                               'w_out': max(a['W'], b['W']), 'tiles': it['tiles']})
                 continue
-            slots, _images, _depth = _pump_slots(it)
-            owner = slots[0][0]['members'][0]
-            pump_owner[owner] = it
-            for unit, _off in slots:
-                for mm in unit['members']:
-                    if mm != owner:
-                        pump_skip.add(mm)
+            pumps.append(it)
+    return sdp, pairs, pumps, fabric
+
+
+def _stage_bram_plan(sol: CombLogic) -> tuple[bool, bool, float]:
+    widths = [sum(op.qint.kif) for op in sol.ops]
+    sdp, pairs, pumps, _ = _bram_configs(sol, widths, sol.ref_count)
+    tiles = float(
+        sum(_tiles_single(unit['m'], unit['W']) for unit in sdp)
+        + sum(pair['tiles'] for pair in pairs)
+        + sum(pump['tiles'] for pump in pumps)
+    )
+    return bool(sdp or pairs or pumps), bool(pumps), tiles
+
+
+def _bram_emit_maps(sol: CombLogic, widths: list[int], ref_count, bram: bool):
+    if not bram:
+        return {}, {}, {}, set(), {}, set(), set()
+    sdp, pairs, pumps, fabric = _bram_configs(sol, widths, ref_count)
+    pump_owner: dict[int, dict] = {}
+    pump_skip: set[int] = set()
+    for it in pumps:
+        slots, _images, _depth = _pump_slots(it)
+        owner = slots[0][0]['members'][0]
+        pump_owner[owner] = it
+        for unit, _off in slots:
+            for mm in unit['members']:
+                if mm != owner:
+                    pump_skip.add(mm)
     packed_owner = {u['members'][0]: u['members'] for u in sdp if len(u['members']) > 1}
     packed_members = {m: u['members'][0] for u in sdp if len(u['members']) > 1 for m in u['members']}
     tdp_owner = {p['a']['members'][0]: p for p in pairs}

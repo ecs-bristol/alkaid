@@ -63,6 +63,28 @@ void inference_f64(double *c_inp, double *c_out, size_t n_samples, size_t n_thre
 """
 
 
+def _bram_schedule(pipeline: Pipeline, clock_period: float, absorb_boundaries: bool):
+    from .verilog.comb import _BRAM_PUMP_STAGE_DELAY, _stage_bram_plan
+
+    stage_plans = [_stage_bram_plan(stage) for stage in pipeline.solutions]
+    usage = [(has_bram, has_pump) for has_bram, has_pump, _tiles in stage_plans]
+    absorb = [False] * len(usage)
+    if absorb_boundaries:
+        from .verilog.pipeline import absorption_plan
+
+        usage, absorb = absorption_plan(pipeline, clock_period, usage)
+
+    extra_cycles = 0
+    for i, (has_bram, has_pump) in enumerate(usage):
+        if not has_bram:
+            continue
+        if has_pump:
+            extra_cycles += _BRAM_PUMP_STAGE_DELAY
+        elif i == len(usage) - 1 or not absorb[i + 1]:
+            extra_cycles += 1
+    return (usage, absorb), extra_cycles, [tiles for _bram, _pump, tiles in stage_plans]
+
+
 class at_path:
     def __init__(self, path: str | Path):
         self._path = Path(path)
@@ -182,6 +204,26 @@ class RTLModel:
         self._lib = None
         self._uuid = None
 
+    @property
+    def pipeline_plan(self) -> dict[str, int | float | list[float]]:
+        """Return the resource and latency plan used by RTL generation."""
+        if self._pipe is None:
+            raise RuntimeError('pipeline plan is unavailable for combinational RTL')
+        (usage, absorb), extra_cycles, stage_tiles = _bram_schedule(
+            self._pipe,
+            self._clock_period,
+            self._flavor == 'verilog',
+        )
+        return {
+            'stages': len(self._pipe.solutions),
+            'bram_stages': sum(has_bram for has_bram, _has_pump in usage),
+            'absorbed_boundaries': sum(absorb),
+            'latency': len(self._pipe.solutions) + extra_cycles,
+            'reg_bits': self._pipe.reg_bits,
+            'bram_tiles': sum(stage_tiles),
+            'stage_bram_tiles': stage_tiles,
+        }
+
     def write(self, metadata: None | dict[str, Any] = None, xls_opt: bool = False, no_shreg: bool = False):
         """Write the RTL project to the specified path.
 
@@ -210,7 +252,7 @@ class RTLModel:
             else:
                 from .verilog import comb_logic_gen
 
-        from .verilog.comb import _BRAM_PUMP_STAGE_DELAY, _stage_bram_usage, table_mem_gen
+        from .verilog.comb import table_mem_gen
 
         (self._path / 'src/static').mkdir(parents=True, exist_ok=True)
         (self._path / 'sim').mkdir(exist_ok=True)
@@ -230,24 +272,16 @@ class RTLModel:
         self._comb.save(self._path / 'model/comb.json.gz')
 
         if self._pipe is not None:  # Pipeline
-            bram_usage = [_stage_bram_usage(stage) for stage in self._pipe.solutions]
-            absorb = [False] * len(bram_usage)
+            bram_plan, bram_latency_extra, _ = _bram_schedule(
+                self._pipe,
+                self._clock_period,
+                flavor == 'verilog',
+            )
+            bram_usage, _ = bram_plan
             pipeline_options = {}
             if flavor == 'verilog':
-                from .verilog import pipeline as pipeline_codegen
-
-                bram_plan = pipeline_codegen.absorption_plan(self._pipe, self._clock_period)
-                bram_usage, absorb = bram_plan
                 pipeline_options['bram_plan'] = bram_plan
             any_pump = any(has_pump for _, has_pump in bram_usage)
-            bram_latency_extra = 0
-            for i, (has_bram, has_pump) in enumerate(bram_usage):
-                if not has_bram:
-                    continue
-                if has_pump:
-                    bram_latency_extra += _BRAM_PUMP_STAGE_DELAY
-                elif i == len(bram_usage) - 1 or not absorb[i + 1]:
-                    bram_latency_extra += 1
 
             if not self._place_holder:
                 # Main logic
