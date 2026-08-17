@@ -63,7 +63,12 @@ void inference_f64(double *c_inp, double *c_out, size_t n_samples, size_t n_thre
 """
 
 
-def _bram_schedule(pipeline: Pipeline, clock_period: float, absorb_boundaries: bool):
+def _bram_schedule(
+    pipeline: Pipeline,
+    clock_period: float,
+    absorb_boundaries: bool,
+    absorb_max_carry8: int | None = None,
+):
     from .verilog.comb import _BRAM_PUMP_STAGE_DELAY, _stage_bram_plan
 
     stage_plans = [_stage_bram_plan(stage) for stage in pipeline.solutions]
@@ -72,7 +77,12 @@ def _bram_schedule(pipeline: Pipeline, clock_period: float, absorb_boundaries: b
     if absorb_boundaries:
         from .verilog.pipeline import absorption_plan
 
-        usage, absorb = absorption_plan(pipeline, clock_period, usage)
+        usage, absorb = absorption_plan(
+            pipeline,
+            clock_period,
+            usage,
+            max_carry8=absorb_max_carry8,
+        )
 
     extra_cycles = 0
     for i, (has_bram, has_pump) in enumerate(usage):
@@ -129,6 +139,7 @@ class RTLModel:
         clock_uncertainty: float = 0.1,
         io_delay_minmax: tuple[float, float] = (0.2, 0.4),
         dsp_accumulators: bool = False,
+        bram_absorb_max_carry8: int | None = None,
     ):
         """Generate an RTL project and optional compiled emulator from `CombLogic`.
 
@@ -160,6 +171,9 @@ class RTLModel:
             Minimum and maximum IO delay in ns used in default OOC scripts. Default is (0.2, 0.4).
         dsp_accumulators : bool, optional
             Map eligible lookup reductions to DSPs. Default is False.
+        bram_absorb_max_carry8 : int | None, optional
+            Maximum dependent CARRY8 blocks allowed after an absorbed BRAM
+            boundary. If None, carry depth does not restrict absorption.
         """
         self._flavor = flavor.lower()
         self._comb = comb_logic
@@ -173,6 +187,9 @@ class RTLModel:
         self._clock_period = clock_period
         self._clock_uncertainty = clock_uncertainty
         self._io_delay_minmax = io_delay_minmax
+        if bram_absorb_max_carry8 is not None and bram_absorb_max_carry8 < 0:
+            raise ValueError('BRAM absorption CARRY8 limit must be non-negative')
+        self._bram_absorb_max_carry8 = bram_absorb_max_carry8
         self._place_holder = False
         self._pipe: Pipeline | None = None
 
@@ -193,6 +210,7 @@ class RTLModel:
                 _latency_cutoff,
                 verbose=False,
                 bram_absorb_depth_budget=bram_absorb_depth_budget,
+                bram_absorb_max_carry8=bram_absorb_max_carry8,
                 dsp_accumulators=dsp_accumulators,
             )
 
@@ -213,6 +231,7 @@ class RTLModel:
             self._pipe,
             self._clock_period,
             self._flavor == 'verilog',
+            self._bram_absorb_max_carry8,
         )
         return {
             'stages': len(self._pipe.solutions),
@@ -276,6 +295,7 @@ class RTLModel:
                 self._pipe,
                 self._clock_period,
                 flavor == 'verilog',
+                self._bram_absorb_max_carry8,
             )
             bram_usage, _ = bram_plan
             pipeline_options = {}
@@ -383,6 +403,7 @@ class RTLModel:
             _metadata['clock_uncertainty'] = self._clock_uncertainty
             _metadata['io_delay_min'] = self._io_delay_minmax[0]
             _metadata['io_delay_max'] = self._io_delay_minmax[1]
+            _metadata['bram_absorb_max_carry8'] = self._bram_absorb_max_carry8
 
         if metadata is not None:
             _metadata.update({k: v for k, v in metadata.items() if k not in _metadata})

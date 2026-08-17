@@ -28,6 +28,51 @@ def _adder_width(comb: CombLogic, idx: int) -> int:
     return max(in0_need, in1_need) + extra + 1
 
 
+def _carry8_depth(
+    comb: CombLogic,
+    start: int = 0,
+    end: int | None = None,
+    registered_ops: frozenset[int] = frozenset(),
+) -> int:
+    end = len(comb.ops) if end is None else end
+    depth = [0] * len(comb.ops)
+    for i in range(start, end):
+        op = comb.ops[i]
+        depth[i] = max(
+            (depth[parent] for parent in op.input_ids if start <= parent < i),
+            default=0,
+        )
+        if i in registered_ops:
+            depth[i] = 0
+        elif op.opcode in (0, 1):
+            depth[i] += ceil(_adder_width(comb, i) / 8)
+    return max(depth[start:end], default=0)
+
+
+def _carry8_interval_depths(
+    comb: CombLogic,
+    boundaries: list[int],
+) -> dict[tuple[int, int], int]:
+    boundary_set = set(boundaries)
+    blocks = [
+        ceil(_adder_width(comb, i) / 8) if op.opcode in (0, 1) else 0
+        for i, op in enumerate(comb.ops)
+    ]
+    result = {}
+    for start in boundaries[:-1]:
+        depth = [0] * len(comb.ops)
+        maximum = 0
+        for i in range(start, len(comb.ops)):
+            depth[i] = max(
+                (depth[parent] for parent in comb.ops[i].input_ids if start <= parent < i),
+                default=0,
+            ) + blocks[i]
+            maximum = max(maximum, depth[i])
+            if i + 1 in boundary_set:
+                result[start, i + 1] = maximum
+    return result
+
+
 def _dsp_accumulator_ops(comb: CombLogic) -> frozenset[int]:
     """Find add/sub nodes reducing lookup results from the same layer."""
     lookup_terms = [0] * len(comb.ops)
@@ -139,6 +184,7 @@ def _bram_dp_split_idxs(
     latency_cutoff: float,
     bram_ops: frozenset[int],
     absorb_depth_budget: float | None = None,
+    absorb_max_carry8: int | None = None,
 ) -> list[int]:
     """Choose contiguous pipeline cuts with BRAM latency included."""
     ops = comb.ops
@@ -152,6 +198,10 @@ def _bram_dp_split_idxs(
     )
     candidates.update(first_use[i] for i in bram_ops if first_use[i] <= n)
     candidates = sorted(candidates)
+    carry8_depths = (
+        _carry8_interval_depths(comb, candidates)
+        if absorb_max_carry8 is not None else {}
+    )
 
     max_depth = latency_cutoff
     input_bits = int(sum(sum(q.kif) for q in comb.inp_qint))
@@ -173,6 +223,7 @@ def _bram_dp_split_idxs(
             if any(first_use[i] < end for i in stage_brams):
                 continue
             current_bram = bool(stage_brams)
+            carry8_depth = carry8_depths.get((start, end), 0)
             for previous_bram in (False, True):
                 previous = best.get((start, previous_bram))
                 if previous is None:
@@ -182,6 +233,10 @@ def _bram_dp_split_idxs(
                     previous_bram
                     and absorb_depth_budget is not None
                     and depth <= absorb_depth_budget + 1e-9
+                    and (
+                        absorb_max_carry8 is None
+                        or carry8_depth <= absorb_max_carry8
+                    )
                 )
                 candidate = (
                     cycles + 1 + int(previous_bram and not absorbed),
@@ -309,6 +364,7 @@ def to_pipeline(
     latency_cutoff: float | None = None,
     verbose=True,
     bram_absorb_depth_budget: float | None = None,
+    bram_absorb_max_carry8: int | None = None,
     dsp_accumulators: bool = False,
 ) -> Pipeline:
     """Split a `CombLogic` program into latency-balanced pipeline stages.
@@ -330,6 +386,9 @@ def to_pipeline(
     bram_absorb_depth_budget : float | None
         Maximum successor-stage depth that can share a cycle with a BRAM
         output register. If None, BRAM boundaries are not absorbed.
+    bram_absorb_max_carry8 : int | None
+        Maximum dependent CARRY8 blocks allowed in an absorbed successor
+        stage. If None, carry depth does not restrict absorption.
     dsp_accumulators : bool
         Map lookup-reduction adders to DSPs and schedule their consumers in
         following stages.
@@ -376,6 +435,7 @@ def to_pipeline(
             latency_cutoff,
             bram_ops,
             absorb_depth_budget=bram_absorb_depth_budget,
+            absorb_max_carry8=bram_absorb_max_carry8,
         )
         n_stages = len(split_idxs) - 1
     elif bram_ops:

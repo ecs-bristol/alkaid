@@ -22,6 +22,7 @@ def absorption_plan(
     csol: Pipeline,
     clock_ns: float,
     usage: list[tuple[bool, bool]] | None = None,
+    max_carry8: int | None = None,
 ):
     usage = usage or [_stage_bram_usage(stage) for stage in csol.solutions]
     absorb = [False] * len(usage)
@@ -32,6 +33,12 @@ def absorption_plan(
             continue
         if _stage_depth(csol.solutions[i]) > depth_budget:
             continue
+        if max_carry8 is not None:
+            from ....trace.pipeline import _carry8_depth
+
+            dsp_ops = frozenset(csol.dsp_ops[i]) if csol.dsp_ops else frozenset()
+            if _carry8_depth(csol.solutions[i], registered_ops=dsp_ops) > max_carry8:
+                continue
         absorb[i] = True
     return usage, absorb
 
