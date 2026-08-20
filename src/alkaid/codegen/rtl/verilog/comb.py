@@ -76,7 +76,11 @@ def _selected(sol: CombLogic, idx: int) -> bool:
     return key in BRAM_SELECTION
 
 
-def _pack_widths_dp(m: int, item_widths: tuple[int, ...]) -> tuple[int, ...]:
+def _pack_widths_dp(
+    m: int,
+    item_widths: tuple[int, ...],
+    max_width: int = BRAM_PACK_MAX_WIDTH,
+) -> tuple[int, ...]:
     subset_widths = [0] * (1 << len(item_widths))
     for mask in range(1, len(subset_widths)):
         bit = mask & -mask
@@ -94,7 +98,7 @@ def _pack_widths_dp(m: int, item_widths: tuple[int, ...]) -> tuple[int, ...]:
         while True:
             word = first | subset
             word_width = subset_widths[word]
-            if word_width <= BRAM_PACK_MAX_WIDTH:
+            if word_width <= max_width:
                 tail_cost, tail = solve(mask ^ word)
                 words = (word,) + tail
                 cost = round(2 * _tiles_single(m, word_width)) + tail_cost
@@ -108,6 +112,16 @@ def _pack_widths_dp(m: int, item_widths: tuple[int, ...]) -> tuple[int, ...]:
         return best[0], best[2]
 
     return solve((1 << len(item_widths)) - 1)[1]
+
+
+def _bram_pack_key(sol: CombLogic, widths: list[int], idx: int) -> tuple:
+    op = sol.ops[idx]
+    pack_key = None
+    if sol.lookup_tables is not None:
+        pack_key = sol.lookup_tables[op.data].pack_key
+    if pack_key is None:
+        return 'addr', op.id0, widths[op.id0], sol.ops[op.id0].qint
+    return 'pack', pack_key, widths[op.id0], sol.ops[op.id0].qint
 
 
 def _bram_pack_groups(sol: CombLogic, widths: list[int], ref_count) -> list[list[int]]:
@@ -124,17 +138,7 @@ def _bram_pack_groups(sol: CombLogic, widths: list[int], ref_count) -> list[list
         if not _selected(sol, i):
             continue
 
-        pack_key = None
-        if sol.lookup_tables is not None:
-            pack_key = getattr(sol.lookup_tables[op.data], 'pack_key', None)
-
-        # Prefer explicit HGQ pack metadata; otherwise fall back to shared SSA
-        # address so the optimization works with no metadata at all.
-        if pack_key is None:
-            key = ('addr', op.id0, bw_in, sol.ops[op.id0].qint)
-        else:
-            key = ('pack', pack_key, bw_in, sol.ops[op.id0].qint)
-        groups.setdefault(key, []).append(i)
+        groups.setdefault(_bram_pack_key(sol, widths, i), []).append(i)
 
     packed_groups: list[list[int]] = []
     for group in groups.values():
@@ -222,8 +226,13 @@ def packed_table_cost(address_bits: int, output_widths: tuple[int, ...]) -> tupl
     """Return stored words and BRAM tiles for tables sharing one address."""
     if BRAM_PACKING_PLANNER not in ('greedy', 'dp', 'joint'):
         raise ValueError(f'unknown BRAM packing planner: {BRAM_PACKING_PLANNER}')
+    rows = 1 << address_bits
+    if BRAM_PACKING_PLANNER == 'joint':
+        width = sum(output_widths)
+        return (rows if output_widths else 0), _tiles_single(address_bits, width)
+
     words = []
-    if BRAM_PACKING_PLANNER in ('dp', 'joint'):
+    if BRAM_PACKING_PLANNER == 'dp':
         packable = tuple(width for width in output_widths if width <= BRAM_PACK_MAX_WIDTH)
         words.extend(width for width in output_widths if width > BRAM_PACK_MAX_WIDTH)
         for mask in _pack_widths_dp(address_bits, packable):
@@ -241,7 +250,6 @@ def packed_table_cost(address_bits: int, output_widths: tuple[int, ...]) -> tupl
         if current:
             words.append(current)
 
-    rows = 1 << address_bits
     return rows * len(words), float(sum(_tiles_single(address_bits, width) for width in words))
 
 
@@ -331,55 +339,203 @@ def _prepare_bram_units(sol: CombLogic, units: list[dict], widths: list[int]) ->
         unit['tiles1'] = _tiles_single(unit['m'], unit['W'])
 
 
-def _refine_bram_plan(sol: CombLogic, units: list[dict], widths: list[int]) -> tuple[list[dict], list[dict]]:
-    sdp, pairs = _match_bram_configs(units)
-    current_cost = sum(unit['tiles1'] for unit in sdp) + sum(pair['tiles'] for pair in pairs)
-    split_units = {}
+def _joint_bram_plan(sol: CombLogic, units: list[dict], widths: list[int]) -> tuple[list[dict], list[dict]]:
+    """Choose among candidate word partitions and SDP/TDP assignments together."""
+    members = sorted(member for unit in units for member in unit['members'])
+    if not members:
+        return [], []
 
-    def make_unit(members: list[int], m: int) -> dict:
-        key = tuple(members)
-        if key not in split_units:
-            unit = {'members': members, 'm': m, 'W': sum(widths[i] for i in members)}
-            _prepare_bram_units(sol, [unit], widths)
-            split_units[key] = unit
-        return split_units[key]
+    groups: dict[tuple, list[int]] = {}
+    for member in members:
+        groups.setdefault(_bram_pack_key(sol, widths, member), []).append(member)
 
-    while True:
-        best = None
-        for pos, unit in enumerate(units):
-            members = unit['members']
-            if len(members) < 2:
+    options: list[tuple[int, list[int]]] = []
+    word_units: list[dict] = []
+    word_groups: list[int] = []
+    word_ids: dict[tuple[int, ...], int] = {}
+    for group_id, group in enumerate(groups.values()):
+        m = widths[sol.ops[group[0]].id0]
+        partitions = [[group]]
+        caps = {
+            word_width
+            for depth, word_width, _tiles in BRAM_SDP_CONFIGS + BRAM_TDP_CONFIGS
+            if (1 << m) <= depth
+        }
+        for cap in sorted(caps):
+            packable = [member for member in group if widths[member] <= cap]
+            partition_words = [[member] for member in group if widths[member] > cap]
+            if packable:
+                masks = _pack_widths_dp(m, tuple(widths[member] for member in packable), cap)
+                partition_words.extend([
+                    [member for bit, member in enumerate(packable) if mask & (1 << bit)]
+                    for mask in masks
+                ])
+            partitions.append(partition_words)
+
+        seen = set()
+        for partition in partitions:
+            key = tuple(sorted(tuple(word) for word in partition))
+            if key in seen:
                 continue
-            rest = len(members) - 1
-            for subset in range(1 << rest):
-                left = [members[0]] + [members[i + 1] for i in range(rest) if subset & (1 << i)]
-                if len(left) == len(members):
-                    continue
-                left_set = set(left)
-                right = [member for member in members if member not in left_set]
-                split_cost = sum(
-                    _tiles_single(unit['m'], sum(widths[i] for i in part))
-                    for part in (left, right)
-                )
-                if split_cost > unit['tiles1'] + 1e-9:
-                    continue
-                split = [make_unit(part, unit['m']) for part in (left, right)]
-                trial = units[:pos] + split + units[pos + 1:]
-                trial_sdp, trial_pairs = _match_bram_configs(trial)
-                cost = (sum(item['tiles1'] for item in trial_sdp)
-                        + sum(pair['tiles'] for pair in trial_pairs))
-                if cost < current_cost - 1e-9 and (best is None or cost < best[0] - 1e-9):
-                    best = cost, trial, trial_sdp, trial_pairs
-        if best is None:
-            return sdp, pairs
-        current_cost, units, sdp, pairs = best
+            seen.add(key)
+            option = []
+            for word_members in partition:
+                word_key = tuple(word_members)
+                if word_key not in word_ids:
+                    word_ids[word_key] = len(word_units)
+                    word_units.append({
+                        'members': word_members,
+                        'm': m,
+                        'W': sum(widths[member] for member in word_members),
+                    })
+                    word_groups.append(group_id)
+                option.append(word_ids[word_key])
+            options.append((group_id, option))
+
+    _prepare_bram_units(sol, word_units, widths)
+
+    # Any two shallow words from different address groups fit one 1024x18 TDP RAM.
+    # Count those matches instead of adding every equivalent pair to the ILP.
+    pooled_words = {
+        word_id
+        for word_id, word in enumerate(word_units)
+        if (1 << word['m']) <= BRAM_TDP_DEPTH // 2 and word['W'] <= BRAM_TDP_PORT_WIDTH
+    }
+    pair_candidates = []
+    for word_a, unit_a in enumerate(word_units):
+        for word_b, unit_b in enumerate(word_units[word_a + 1:], word_a + 1):
+            if word_groups[word_a] == word_groups[word_b]:
+                continue
+            if word_a in pooled_words and word_b in pooled_words:
+                continue
+            meta = _pair_config(unit_a, unit_b)
+            if meta is None or meta['tiles'] >= unit_a['tiles1'] + unit_b['tiles1'] - 1e-9:
+                continue
+            pair_candidates.append((word_a, word_b, meta))
+
+    n_groups = len(groups)
+    n_options = len(options)
+    n_words = len(word_units)
+    n_pairs = len(pair_candidates)
+    word_col = n_options
+    pooled_col = n_options + n_words
+    pooled_ids = {word_id: pos for pos, word_id in enumerate(sorted(pooled_words))}
+    pair_col = pooled_col + len(pooled_ids)
+    pool_count_col = pair_col + n_pairs
+    n_variables = pool_count_col + int(bool(pooled_ids))
+    rows = []
+    cols = []
+    data = []
+    lower = [1.0] * n_groups + [0.0] * n_words
+    upper = lower.copy()
+
+    for option_id, (group_id, option_words) in enumerate(options):
+        rows.append(group_id)
+        cols.append(option_id)
+        data.append(1.0)
+        for word_id in option_words:
+            rows.append(n_groups + word_id)
+            cols.append(option_id)
+            data.append(-1.0)
+
+    for word_id in range(n_words):
+        rows.append(n_groups + word_id)
+        cols.append(word_col + word_id)
+        data.append(1.0)
+        if word_id in pooled_ids:
+            rows.append(n_groups + word_id)
+            cols.append(pooled_col + pooled_ids[word_id])
+            data.append(1.0)
+
+    for pair_id, (word_a, word_b, _meta) in enumerate(pair_candidates):
+        rows.extend((n_groups + word_a, n_groups + word_b))
+        cols.extend((pair_col + pair_id, pair_col + pair_id))
+        data.extend((1.0, 1.0))
+
+    if pooled_ids:
+        pool_row = n_groups + n_words
+        for word_id, pos in pooled_ids.items():
+            rows.append(pool_row)
+            cols.append(pooled_col + pos)
+            data.append(1.0)
+        rows.append(pool_row)
+        cols.append(pool_count_col)
+        data.append(-2.0)
+        lower.append(0.0)
+        upper.append(0.0)
+
+        for group_id in sorted({word_groups[word_id] for word_id in pooled_ids}):
+            group_row = len(lower)
+            for word_id, pos in pooled_ids.items():
+                if word_groups[word_id] == group_id:
+                    rows.append(group_row)
+                    cols.append(pooled_col + pos)
+                    data.append(1.0)
+            rows.append(group_row)
+            cols.append(pool_count_col)
+            data.append(-1.0)
+            lower.append(-np.inf)
+            upper.append(0.0)
+
+    # Prefer fewer memory units when tile costs tie.
+    scale = len(members) + 1
+    objective = np.asarray(
+        [0.0] * n_options
+        + [round(2 * word['tiles1']) * scale + 1 for word in word_units]
+        + [0.0] * len(pooled_ids)
+        + [round(2 * meta['tiles']) * scale + 1 for _, _, meta in pair_candidates]
+        + ([scale + 1] if pooled_ids else [])
+    )
+    assignment = coo_array(
+        (data, (rows, cols)),
+        shape=(len(lower), n_variables),
+    )
+    upper_bounds = np.ones(n_variables)
+    if pooled_ids:
+        upper_bounds[pool_count_col] = len(pooled_ids) // 2
+    result = milp(
+        objective,
+        integrality=np.ones(len(objective)),
+        bounds=Bounds(0, upper_bounds),
+        constraints=LinearConstraint(assignment, lower, upper),
+    )
+    if not result.success:
+        raise RuntimeError(result.message)
+
+    sdp = [
+        word
+        for selected, word in zip(result.x[word_col:pooled_col], word_units)
+        if selected > 0.5
+    ]
+    pairs = [
+        {'a': word_units[a], 'b': word_units[b], **meta}
+        for selected, (a, b, meta) in zip(result.x[pair_col:pool_count_col], pair_candidates)
+        if selected > 0.5
+    ]
+
+    by_group: dict[int, list[int]] = {}
+    for word_id, pos in pooled_ids.items():
+        if result.x[pooled_col + pos] > 0.5:
+            by_group.setdefault(word_groups[word_id], []).append(word_id)
+    while by_group:
+        group_a, group_b = sorted(by_group, key=lambda group: len(by_group[group]))[-2:]
+        word_a = by_group[group_a].pop()
+        word_b = by_group[group_b].pop()
+        if not by_group[group_a]:
+            del by_group[group_a]
+        if not by_group[group_b]:
+            del by_group[group_b]
+        meta = _pair_config(word_units[word_a], word_units[word_b])
+        assert meta is not None
+        pairs.append({'a': word_units[word_a], 'b': word_units[word_b], **meta})
+    return sdp, pairs
 
 
 def plan_bram_configs(sol: CombLogic, units: list[dict], widths: list[int]) -> tuple[list[dict], list[dict]]:
     """Assign BRAM units to SDP or TDP primitives."""
-    _prepare_bram_units(sol, units, widths)
     if BRAM_PACKING_PLANNER == 'joint':
-        return _refine_bram_plan(sol, units, widths)
+        return _joint_bram_plan(sol, units, widths)
+    _prepare_bram_units(sol, units, widths)
     return _match_bram_configs(units)
 
 
