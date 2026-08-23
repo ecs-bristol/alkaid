@@ -140,6 +140,7 @@ class RTLModel:
         io_delay_minmax: tuple[float, float] = (0.2, 0.4),
         dsp_accumulators: bool = False,
         bram_absorb_max_carry8: int | None = None,
+        bram_absorb_boundaries: bool = True,
     ):
         """Generate an RTL project and optional compiled emulator from `CombLogic`.
 
@@ -174,6 +175,9 @@ class RTLModel:
         bram_absorb_max_carry8 : int | None, optional
             Maximum dependent CARRY8 blocks allowed after an absorbed BRAM
             boundary. If None, carry depth does not restrict absorption.
+        bram_absorb_boundaries : bool, optional
+            Absorb eligible pipeline registers into BRAM output boundaries
+            for Verilog generation. Default is True.
         """
         self._flavor = flavor.lower()
         self._comb = comb_logic
@@ -190,6 +194,7 @@ class RTLModel:
         if bram_absorb_max_carry8 is not None and bram_absorb_max_carry8 < 0:
             raise ValueError('BRAM absorption CARRY8 limit must be non-negative')
         self._bram_absorb_max_carry8 = bram_absorb_max_carry8
+        self._bram_absorb_boundaries = bram_absorb_boundaries and self._flavor == 'verilog'
         self._place_holder = False
         self._pipe: Pipeline | None = None
 
@@ -199,7 +204,7 @@ class RTLModel:
             _latency_cutoff = latency_cutoff if latency_cutoff > 0 else None
             _n_stages = n_stages if n_stages > 0 else None
             bram_absorb_depth_budget = None
-            if self._flavor == 'verilog':
+            if self._bram_absorb_boundaries:
                 from .verilog.pipeline import absorption_depth_budget
 
                 bram_absorb_depth_budget = absorption_depth_budget(clock_period)
@@ -230,7 +235,7 @@ class RTLModel:
         (usage, absorb), extra_cycles, stage_tiles = _bram_schedule(
             self._pipe,
             self._clock_period,
-            self._flavor == 'verilog',
+            self._bram_absorb_boundaries,
             self._bram_absorb_max_carry8,
         )
         return {
@@ -294,7 +299,7 @@ class RTLModel:
             bram_plan, bram_latency_extra, _ = _bram_schedule(
                 self._pipe,
                 self._clock_period,
-                flavor == 'verilog',
+                self._bram_absorb_boundaries,
                 self._bram_absorb_max_carry8,
             )
             bram_usage, _ = bram_plan
@@ -404,6 +409,7 @@ class RTLModel:
             _metadata['io_delay_min'] = self._io_delay_minmax[0]
             _metadata['io_delay_max'] = self._io_delay_minmax[1]
             _metadata['bram_absorb_max_carry8'] = self._bram_absorb_max_carry8
+            _metadata['bram_absorb_boundaries'] = self._bram_absorb_boundaries
 
         if metadata is not None:
             _metadata.update({k: v for k, v in metadata.items() if k not in _metadata})
