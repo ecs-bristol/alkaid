@@ -91,9 +91,12 @@ class LookupTable:
         spec: TableSpec | None = None,
         mask: NDArray[np.bool_] | None = None,
         pack_key: str | None = None,
+        bram: bool | None = None,
     ):
         assert values.ndim == 1, 'Lookup table values must be 1-dimensional'
         self.pack_key = pack_key
+        # False pins the table to fabric; otherwise the planner decides.
+        self.bram = bram
         if spec is not None:
             assert values.dtype == np.int32, f'{values.dtype}'
             self.spec = spec
@@ -138,6 +141,8 @@ class LookupTable:
         }
         if self.pack_key is not None:
             data['pack_key'] = self.pack_key
+        if self.bram is not None:
+            data['bram'] = self.bram
         return data
 
     @classmethod
@@ -150,7 +155,7 @@ class LookupTable:
             inp_width=spec_data['inp_width'],
         )
         table = np.array(data['table'], dtype=np.int32)
-        return cls(table, spec=spec, pack_key=data.get('pack_key'))
+        return cls(table, spec=spec, pack_key=data.get('pack_key'), bram=data.get('bram'))
 
     def _get_pads(self, qint: QInterval) -> tuple[int, int]:
         k, i, f = qint.kif
@@ -183,9 +188,9 @@ class LookupTable:
 
     def __getitem__(self, item) -> 'LookupTable':
         table = self.float_table[item]
-        _mask = self.mask[item] if self.mask is not None else None
-        _table, _spec, _ = to_spec(table)
-        return LookupTable(_spec, _table, _mask, pack_key=self.pack_key)
+        mask = self.mask[item] if self.mask is not None else None
+        spec, values, _ = to_spec(table)
+        return LookupTable(values, spec=spec, mask=mask, pack_key=self.pack_key, bram=self.bram)
 
     def __hash__(self) -> int:
         return hash(self.spec.hash)

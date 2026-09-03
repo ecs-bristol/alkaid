@@ -63,7 +63,7 @@ def _trace(inputs: Sequence[FVariable], outputs: Sequence[FVariable]):
     variables = gather_variables(inputs, outputs)
     ops: list[Op] = []
     inp_uuids = {v.id: i for i, v in enumerate(inputs)}
-    table_id_map: dict[str, int] = {}
+    table_id_map: dict[tuple[str, str | None, bool | None], int] = {}
     lookup_tables = []
 
     index: dict[UUID, int] = {}
@@ -145,13 +145,12 @@ def _trace(inputs: Sequence[FVariable], outputs: Sequence[FVariable]):
                 data = v._data
                 assert id0 < ii, f'{id0} {ii} {v.id}'
                 assert v._table is not None, 'lookup must have a table'
-                _pk = getattr(v._table, 'pack_key', None)
-                tb_bash = v._table.spec.hash if _pk is None else f'{v._table.spec.hash}:{_pk}'
-                if tb_bash in table_id_map:
-                    data = table_id_map[tb_bash]
+                table_key = (v._table.spec.hash, v._table.pack_key, v._table.bram)
+                if table_key in table_id_map:
+                    data = table_id_map[table_key]
                 else:
                     data = len(table_id_map)
-                    table_id_map[tb_bash] = data
+                    table_id_map[table_key] = data
                     lookup_tables.append(v._table)
                 op = Op(id0, -1, opcode, data, v.unscaled.qint, v.latency, 0.0)
             case 'bit_unary':

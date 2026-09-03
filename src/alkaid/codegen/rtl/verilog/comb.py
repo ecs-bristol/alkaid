@@ -68,6 +68,8 @@ def selection_key(sol: CombLogic, idx: int) -> str | None:
 
 
 def _selected(sol: CombLogic, idx: int) -> bool:
+    if sol.lookup_tables is not None and sol.lookup_tables[sol.ops[idx].data].bram is False:
+        return False
     if BRAM_SELECTION is None:
         return True
     key = selection_key(sol, idx)
